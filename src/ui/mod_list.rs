@@ -86,6 +86,8 @@ impl ModScanApp {
                         let mod_idx = this.filtered_indices[row_idx];
                         let record = &mods[mod_idx];
                         let slug = record.manifest.slug.clone();
+                        let delete_slug = slug.clone();
+                        let is_updating = this.updating.is_some();
                         let selected = this.selected_slug.as_deref() == Some(slug.as_str());
                         let differs = this.diff_slugs.get(&slug).copied().unwrap_or(false);
                         let has_rewrite =
@@ -186,7 +188,21 @@ impl ModScanApp {
                                                         record.license.verdict.label(),
                                                         l_bg,
                                                         l_fg,
-                                                    )),
+                                                    ))
+                                                    .child(
+                                                        IconButton::new(
+                                                            ("mod-row-delete", row_idx),
+                                                            sym_icon("delete_outline"),
+                                                            "Remove mod",
+                                                        )
+                                                        .button_size(ButtonSize::ExtraSmall)
+                                                        .variant(IconButtonVariant::Standard)
+                                                        .disabled(is_updating)
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.delete_mod(&delete_slug, cx);
+                                                        })),
+                                                    ),
                                             ),
                                     )
                                     .child(
