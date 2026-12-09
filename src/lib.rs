@@ -1,5 +1,6 @@
 //! ModScan MD3E — Material 3 Expressive compatibility ledger powered by `hopper-core`.
 
+pub mod custom_mod;
 pub mod export;
 pub mod manifest;
 pub mod model;

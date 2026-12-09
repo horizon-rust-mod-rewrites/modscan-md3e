@@ -351,3 +351,133 @@ fn bundled_manifest_has_128_releases_and_unsupported_jar_is_retained() {
         "Sunrise #[mod_api::sunrise_mod]"
     );
 }
+
+#[test]
+fn parse_modrinth_input_handles_urls_slugs_and_versions() {
+    use crate::custom_mod::parse_modrinth_input;
+
+    let slug = parse_modrinth_input("sodium").expect("bare slug");
+    assert_eq!(slug.project_or_id, "sodium");
+    assert_eq!(slug.version_id, None);
+
+    let proj_url = parse_modrinth_input("https://modrinth.com/mod/lithium/").expect("project url");
+    assert_eq!(proj_url.project_or_id, "lithium");
+    assert_eq!(proj_url.version_id, None);
+
+    let ver_url = parse_modrinth_input(
+        "https://modrinth.com/mod/sodium/version/Q5eO2uNw?ref=home",
+    )
+    .expect("version url");
+    assert_eq!(ver_url.project_or_id, "sodium");
+    assert_eq!(ver_url.version_id.as_deref(), Some("Q5eO2uNw"));
+
+    assert!(parse_modrinth_input("https://example.com/foo.jar").is_err());
+    assert!(parse_modrinth_input("   ").is_err());
+}
+
+#[test]
+fn add_custom_mod_from_local_jar_scans_and_persists() {
+    use crate::custom_mod::{CustomModSource, add_and_scan_custom_mod, remove_user_mod};
+    use crate::storage::{AppPaths, load_user_manifest, merge_manifests};
+    use std::io::Write;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(root.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure dirs");
+
+    // Seed a minimal local Hopper library so no network call is needed
+    let lib_dir = paths.hopper_library_dir().join("events");
+    std::fs::create_dir_all(&lib_dir).expect("mkdir library");
+    std::fs::write(
+        lib_dir.join("client-tick.toml"),
+        r#"
+[from]
+loader = "fabric"
+class = "net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents"
+
+[to]
+hook = "on_client_tick"
+
+[info]
+status = "direct"
+notes = "Register on Horizon."
+since_api = "0.2"
+"#,
+    )
+    .expect("write toml");
+
+    // Build a minimal valid Fabric JAR containing fabric.mod.json
+    let jar_path = root.path().join("my-cool-mod-1.2.3.jar");
+    {
+        let file = std::fs::File::create(&jar_path).expect("create jar");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("fabric.mod.json", opts).expect("start file");
+        zip.write_all(
+            br#"{
+                "schemaVersion": 1,
+                "id": "my_cool_mod",
+                "version": "1.2.3",
+                "name": "My Cool Mod",
+                "environment": "*"
+            }"#,
+        )
+        .expect("write json");
+        zip.finish().expect("finish zip");
+    }
+
+    let added = add_and_scan_custom_mod(
+        &paths,
+        CustomModSource::LocalJar {
+            path: jar_path,
+            title: None,
+            license: Some("MIT".into()),
+        },
+    )
+    .expect("add local jar");
+
+    assert_eq!(added.manifest.slug, "local-my-cool-mod-1-2-3");
+    assert_eq!(added.horizon.mod_id, "my_cool_mod");
+    assert_eq!(added.horizon.version, "1.2.3");
+    assert_eq!(added.sunrise.mod_id, "my_cool_mod");
+    assert!(paths.jar_path(&added.manifest.sha1).exists());
+
+    // Persisted in user-manifest.json and merges cleanly without duplicates
+    let persisted = load_user_manifest(&paths.user_manifest_path()).expect("load user manifest");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].slug, added.manifest.slug);
+
+    let merged = merge_manifests(vec![sample_manifest()], persisted);
+    assert_eq!(merged.len(), 2);
+
+    assert!(remove_user_mod(&paths, &added.manifest.slug).expect("remove"));
+    assert!(
+        load_user_manifest(&paths.user_manifest_path())
+            .expect("reload")
+            .is_empty()
+    );
+}
+
+#[test]
+fn add_custom_mod_rejects_non_jar_file() {
+    use crate::custom_mod::{CustomModSource, add_and_scan_custom_mod};
+    use crate::storage::AppPaths;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(root.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure dirs");
+    std::fs::create_dir_all(paths.hopper_library_dir()).expect("mkdir library");
+
+    let bad_file = root.path().join("not-a-jar.jar");
+    std::fs::write(&bad_file, b"hello world").expect("write bad file");
+
+    let res = add_and_scan_custom_mod(
+        &paths,
+        CustomModSource::LocalJar {
+            path: bad_file,
+            title: None,
+            license: None,
+        },
+    );
+    assert!(res.is_err());
+}

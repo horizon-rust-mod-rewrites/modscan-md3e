@@ -9,13 +9,15 @@ use gpui_kit_material::color::themes::{Contrast, ThemeId, ThemeMode};
 use gpui_kit_material::icons::Assets;
 use gpui_kit_material::theme;
 use modscan_md3e::manifest::load_bundled_manifest;
-use modscan_md3e::storage::AppPaths;
+use modscan_md3e::storage::{AppPaths, load_user_manifest, merge_manifests};
 use ui::ModScanApp;
 
 fn main() {
     let paths = AppPaths::default_app_data();
     let _ = paths.ensure_dirs();
-    let manifest = load_bundled_manifest().unwrap_or_default();
+    let bundled = load_bundled_manifest().unwrap_or_default();
+    let custom = load_user_manifest(&paths.user_manifest_path()).unwrap_or_default();
+    let manifest = merge_manifests(bundled, custom);
 
     let initial_scheme = ThemeId::Ocean.scheme(ThemeMode::Dark, Contrast::Standard);
 

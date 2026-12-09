@@ -1,8 +1,11 @@
 //! Root Material 3 Expressive GPUI application shell (`TopAppBar` + `PaneScaffold::list_detail` + `Snackbar`).
 
+mod add_mod_dialog;
 mod detail;
 mod mod_list;
 mod overview;
+
+use add_mod_dialog::AddModDialogState;
 
 use gpui::{
     App, Context, Entity, IntoElement, Render, SharedString, Styled, Window, div, prelude::*,
@@ -25,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Helper to create a Material Symbols `Symbol` safely with fallback.
+/// Helper to create a Material Symbols `Icon` safely with fallback.
 pub fn sym_icon(name: &str) -> Symbol {
     Symbol::named(name)
         .or_else(|| Symbol::named("apps"))
@@ -137,6 +140,8 @@ pub struct ModScanApp {
     pub api_status_filter: ApiStatusFilter,
     pub accordion: DetailAccordionState,
 
+    pub add_dialog: AddModDialogState,
+
     pub updating: Option<UpdateBannerState>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub snackbar: Option<SnackbarNotice>,
@@ -186,6 +191,7 @@ impl ModScanApp {
         })
         .detach();
 
+        let add_dialog = AddModDialogState::new(window, cx);
         let selected_slug = horizon_cache.mods.first().map(|m| m.manifest.slug.clone());
 
         let mut app = Self {
@@ -207,6 +213,7 @@ impl ModScanApp {
             sort_desc: true,
             api_status_filter: ApiStatusFilter::All,
             accordion: DetailAccordionState::default(),
+            add_dialog,
             updating: None,
             cancel_flag: None,
             snackbar: None,
@@ -591,6 +598,13 @@ impl ModScanApp {
                 this.set_target(TargetKind::from_id(val.as_ref()), cx);
             }));
 
+        let add_mod_btn = material_button("add-mod-btn", ButtonVariant::Filled)
+            .icon(sym_icon("add"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_add_mod_dialog(cx);
+            }))
+            .child("Add Mod");
+
         let update_btn = material_button("update-hopper-btn", ButtonVariant::Tonal)
             .icon(sym_icon("sync"))
             .disabled(is_updating)
@@ -663,16 +677,13 @@ impl ModScanApp {
             .container(ColorRole::SURFACE_CONTAINER)
             .title_content(title_row)
             .action(target_switch)
+            .action(add_mod_btn)
             .action(update_btn)
             .action(export_btn)
             .action(theme_btn)
     }
 
-    fn render_update_progress_bar(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_update_progress_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(banner) = &self.updating {
             let progress_el = match banner.fraction {
                 Some(frac) => progress("update-linear-progress", frac, window, cx),
@@ -766,6 +777,7 @@ impl Render for ModScanApp {
             .child(self.render_top_bar(cx))
             .child(self.render_update_progress_bar(window, cx))
             .child(div().flex_1().min_h_0().w_full().child(scaffold))
+            .child(self.render_add_mod_dialog(cx))
             .children(snackbar_el)
     }
 }

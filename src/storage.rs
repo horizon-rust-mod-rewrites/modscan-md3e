@@ -1,8 +1,9 @@
 //! OS app data directory layout, SHA-1 hashing, and atomic scan cache persistence.
 
-use crate::model::{ScanCache, TargetKind};
+use crate::model::{ModManifestEntry, ScanCache, TargetKind};
 use anyhow::{Context, Result};
 use sha1::{Digest, Sha1};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Managed local cache paths inside the OS app data directory.
@@ -51,6 +52,11 @@ impl AppPaths {
         self.root.join(format!("scans-{}.json", target.id()))
     }
 
+    /// Path to persisted user-added mod manifest entries (`user-manifest.json`).
+    pub fn user_manifest_path(&self) -> PathBuf {
+        self.root.join("user-manifest.json")
+    }
+
     /// Directory for exported CSV summaries.
     pub fn exports_dir(&self) -> PathBuf {
         self.root.join("exports")
@@ -97,4 +103,46 @@ pub fn load_scan_cache(path: &Path) -> Result<Option<ScanCache>> {
     let cache: ScanCache = serde_json::from_slice(&bytes)
         .with_context(|| format!("failed to deserialize scan cache {}", path.display()))?;
     Ok(Some(cache))
+}
+
+/// Load persisted user-added mods from `user-manifest.json` (empty if absent).
+pub fn load_user_manifest(path: &Path) -> Result<Vec<ModManifestEntry>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read user manifest {}", path.display()))?;
+    let entries: Vec<ModManifestEntry> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed to deserialize user manifest {}", path.display()))?;
+    Ok(entries)
+}
+
+/// Atomically save user-added mods to `user-manifest.json`.
+pub fn save_user_manifest_atomic(path: &Path, entries: &[ModManifestEntry]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent directory {}", parent.display()))?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    let payload =
+        serde_json::to_vec_pretty(entries).context("failed to serialize user manifest to JSON")?;
+    std::fs::write(&tmp_path, payload)
+        .with_context(|| format!("failed to write temporary user manifest {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to atomically replace {}", path.display()))?;
+    Ok(())
+}
+
+/// Merge bundled and user-added manifests, deduplicating by slug (user entries override/append).
+pub fn merge_manifests(
+    bundled: Vec<ModManifestEntry>,
+    custom: Vec<ModManifestEntry>,
+) -> Vec<ModManifestEntry> {
+    let custom_slugs: HashSet<String> = custom.iter().map(|e| e.slug.clone()).collect();
+    let mut merged: Vec<ModManifestEntry> = bundled
+        .into_iter()
+        .filter(|e| !custom_slugs.contains(&e.slug))
+        .collect();
+    merged.extend(custom);
+    merged
 }
