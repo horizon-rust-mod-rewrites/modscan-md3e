@@ -162,6 +162,18 @@ impl ModScanApp {
                                         .child("Open in Modrinth"),
                                 )
                             })
+                            .child({
+                                let delete_slug = record.manifest.slug.clone();
+                                let is_updating = self.updating.is_some();
+                                material_button("header-delete-mod-btn", ButtonVariant::Outlined)
+                                    .button_size(ButtonSize::ExtraSmall)
+                                    .icon(sym_icon("delete_outline"))
+                                    .disabled(is_updating)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_mod(&delete_slug, cx);
+                                    }))
+                                    .child("Remove")
+                            })
                             .child(detail_pill(record.verdict.label(), v_bg, v_fg))
                             .child(detail_pill(
                                 self.active_target.label(),
