@@ -1,9 +1,11 @@
-//! Unit tests for dual-target Horizon/Sunrise evaluation, judge() thresholds, and JSON cache fidelity.
+//! Unit tests for dual-target Horizon/Sunrise evaluation, judge() thresholds,
+//! JSON cache fidelity, multi-JAR batch scanning, side classification, and existing rewrites.
 
-use crate::manifest::load_bundled_manifest;
+use crate::manifest::parse_manifest_csv;
 use crate::model::{
-    LicenseInfo, MappedApi, MappingStatus, ModManifestEntry, ModScanRecord, ModVerdict, ScanCache,
-    Sha1Integrity, TargetKind, UnknownClass, for_target_text, judge_scan,
+    LicenseInfo, MappedApi, MappingStatus, ModManifestEntry, ModScanRecord, ModSide, ModVerdict,
+    ScanCache, Sha1Integrity, TargetKind, UnknownClass, find_existing_rewrites, for_target_text,
+    judge_scan, load_existing_rewrites,
 };
 use crate::scanner::{evaluate_scan_for_target, scan_jar_both_targets};
 use crate::storage::{load_scan_cache, save_scan_cache_atomic, sha1_hex};
@@ -28,6 +30,7 @@ fn sample_manifest() -> ModManifestEntry {
         source_url: "https://github.com/example/sample-mod".into(),
         api_version_url: "https://api.modrinth.com/v2/version/ver123".into(),
         download_url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/ver123/sample.jar".into(),
+        side_hint: String::new(),
     }
 }
 
@@ -322,16 +325,21 @@ fn json_cache_round_trip_preserves_full_api_fidelity() {
 }
 
 #[test]
-fn bundled_manifest_has_128_releases_and_unsupported_jar_is_retained() {
-    let entries = load_bundled_manifest().expect("bundled CSV parses");
-    assert_eq!(entries.len(), 128);
+fn parse_manifest_csv_and_unsupported_jar_is_retained() {
+    let csv = "project_id,version_id,slug,title,loader,version_number,input_sha1,license,modrinth_url,release_url,source_url,api_version_url,side_hint\nP7dR8mSH,ver123,sample-mod,Sample Mod,fabric,1.0.0,0123456789abcdef0123456789abcdef01234567,MIT,https://modrinth.com/mod/sample-mod,https://modrinth.com/mod/sample-mod/version/ver123,https://github.com/example/sample-mod,https://api.modrinth.com/v2/version/ver123,client\n";
+    let entries = parse_manifest_csv(csv).expect("CSV parses");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].side_hint, "client");
 
     // Build an empty non-Fabric/NeoForge ZIP archive to verify Unsupported retention
     let mut buf = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
-        zip.start_file("META-INF/MANIFEST.MF", zip::write::SimpleFileOptions::default())
-            .unwrap();
+        zip.start_file(
+            "META-INF/MANIFEST.MF",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
         zip.write_all(b"Manifest-Version: 1.0\n").unwrap();
         zip.finish().unwrap();
     }
@@ -364,10 +372,9 @@ fn parse_modrinth_input_handles_urls_slugs_and_versions() {
     assert_eq!(proj_url.project_or_id, "lithium");
     assert_eq!(proj_url.version_id, None);
 
-    let ver_url = parse_modrinth_input(
-        "https://modrinth.com/mod/sodium/version/Q5eO2uNw?ref=home",
-    )
-    .expect("version url");
+    let ver_url =
+        parse_modrinth_input("https://modrinth.com/mod/sodium/version/Q5eO2uNw?ref=home")
+            .expect("version url");
     assert_eq!(ver_url.project_or_id, "sodium");
     assert_eq!(ver_url.version_id.as_deref(), Some("Q5eO2uNw"));
 
@@ -379,7 +386,6 @@ fn parse_modrinth_input_handles_urls_slugs_and_versions() {
 fn add_custom_mod_from_local_jar_scans_and_persists() {
     use crate::custom_mod::{CustomModSource, add_and_scan_custom_mod, remove_user_mod};
     use crate::storage::{AppPaths, load_user_manifest, merge_manifests};
-    use std::io::Write;
 
     let root = tempfile::tempdir().expect("tempdir");
     let paths = AppPaths::from_root(root.path().to_path_buf());
@@ -480,4 +486,123 @@ fn add_custom_mod_rejects_non_jar_file() {
         },
     );
     assert!(res.is_err());
+}
+
+#[test]
+fn mod_side_classification_and_sort_order() {
+    // Modrinth client_side / server_side mapping
+    assert_eq!(ModSide::from_modrinth_sides("required", "unsupported"), ModSide::Client);
+    assert_eq!(ModSide::from_modrinth_sides("optional", "unsupported"), ModSide::Client);
+    assert_eq!(ModSide::from_modrinth_sides("unsupported", "required"), ModSide::Server);
+    assert_eq!(ModSide::from_modrinth_sides("required", "required"), ModSide::Both);
+    assert_eq!(ModSide::from_modrinth_sides("optional", "optional"), ModSide::Either);
+    assert_eq!(ModSide::from_modrinth_sides("required", "optional"), ModSide::Either);
+
+    // JAR environment fallback
+    assert_eq!(ModSide::from_env("client"), ModSide::Client);
+    assert_eq!(ModSide::from_env("server"), ModSide::Server);
+    assert_eq!(ModSide::from_env("both"), ModSide::Both);
+    assert_eq!(ModSide::from_env("*"), ModSide::Either);
+    assert_eq!(ModSide::from_env("either"), ModSide::Either);
+
+    // Deterministic sort rank: Client < Server < Both < Either
+    assert!(ModSide::Client.sort_rank() < ModSide::Server.sort_rank());
+    assert!(ModSide::Server.sort_rank() < ModSide::Both.sort_rank());
+    assert!(ModSide::Both.sort_rank() < ModSide::Either.sort_rank());
+
+    // ModScanRecord::side prefers manifest.side_hint over JAR environment
+    let mut rec = ModScanRecord::pending(sample_manifest(), TargetKind::Horizon);
+    rec.environment = "*".into();
+    assert_eq!(rec.side(), ModSide::Either);
+    rec.manifest.side_hint = "both".into();
+    assert_eq!(rec.side(), ModSide::Both);
+}
+
+#[test]
+fn multi_jar_batch_scans_multiple_files_and_persists() {
+    use crate::custom_mod::{add_and_scan_local_jars, parse_jar_paths_input};
+    use crate::storage::{AppPaths, load_user_manifest};
+
+    let parsed = parse_jar_paths_input(" \"/tmp/a.jar\" ; /tmp/b.jar \n '/tmp/c.jar' ");
+    assert_eq!(parsed.len(), 3);
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(root.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure dirs");
+    std::fs::create_dir_all(paths.hopper_library_dir()).expect("mkdir library");
+
+    let make_jar = |filename: &str, id: &str, name: &str, env: &str| {
+        let p = root.path().join(filename);
+        let file = std::fs::File::create(&p).expect("create jar");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("fabric.mod.json", opts).expect("start file");
+        let json = format!(
+            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","name":"{name}","environment":"{env}"}}"#
+        );
+        zip.write_all(json.as_bytes()).expect("write json");
+        zip.finish().expect("finish zip");
+        p
+    };
+
+    let jar_a = make_jar("alpha-1.0.jar", "alpha", "Alpha Mod", "client");
+    let jar_b = make_jar("beta-1.0.jar", "beta", "Beta Mod", "server");
+    let bad_jar = root.path().join("broken.jar");
+    std::fs::write(&bad_jar, b"not a zip").expect("write bad");
+
+    let batch = add_and_scan_local_jars(
+        &paths,
+        &[jar_a, jar_b, bad_jar],
+        Some("MIT"),
+    )
+    .expect("batch succeeds when at least one jar succeeds");
+
+    assert_eq!(batch.added.len(), 2);
+    assert_eq!(batch.errors.len(), 1);
+
+    let persisted = load_user_manifest(&paths.user_manifest_path()).expect("load user manifest");
+    assert_eq!(persisted.len(), 2);
+}
+
+#[test]
+fn existing_rewrites_load_and_match_modrinth_slug() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let ports_dir = root.path().join("ports");
+    std::fs::create_dir_all(&ports_dir).expect("mkdir ports");
+
+    std::fs::write(
+        ports_dir.join("earshot.toml"),
+        r#"
+[original]
+modrinth = "simple-voice-chat"
+name = "Simple Voice Chat"
+
+[horizon]
+registry = "earshot"
+name = "Earshot"
+builds = "0.1"
+
+[info]
+ported_by = "selfmonoraque5"
+tested = "2026-04-01"
+notes = "Full voice chat rewrite."
+"#,
+    )
+    .expect("write port toml");
+
+    let rewrites = load_existing_rewrites(&ports_dir);
+    assert_eq!(rewrites.len(), 1);
+    assert_eq!(rewrites[0].display_name(), "Earshot");
+    assert_eq!(
+        rewrites[0].registry_url(),
+        "https://gitlab.com/horizon-rust/horizon-mods/-/blob/main/mods/earshot.toml"
+    );
+
+    let mut manifest = sample_manifest();
+    manifest.slug = "simple-voice-chat".into();
+    let rec = ModScanRecord::pending(manifest, TargetKind::Horizon);
+
+    let matched = find_existing_rewrites(&rewrites, &rec);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].registry, "earshot");
 }

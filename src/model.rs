@@ -260,21 +260,26 @@ pub struct ModManifestEntry {
     pub api_version_url: String,
     #[serde(default)]
     pub download_url: String,
+    /// Optional normalized side hint (`"client"`, `"server"`, `"both"`, `"either"`).
+    #[serde(default)]
+    pub side_hint: String,
 }
 
 impl ModManifestEntry {
     pub fn effective_modrinth_url(&self) -> String {
         if !self.modrinth_url.is_empty() {
             self.modrinth_url.clone()
-        } else {
+        } else if !self.project_id.is_empty() && !self.slug.is_empty() {
             format!("https://modrinth.com/mod/{}", self.slug)
+        } else {
+            String::new()
         }
     }
 
     pub fn effective_release_url(&self) -> String {
         if !self.release_url.is_empty() {
             self.release_url.clone()
-        } else if !self.version_id.is_empty() {
+        } else if !self.version_id.is_empty() && !self.slug.is_empty() {
             format!(
                 "https://modrinth.com/mod/{}/version/{}",
                 self.slug, self.version_id
@@ -289,8 +294,10 @@ impl ModManifestEntry {
             self.api_version_url.clone()
         } else if !self.version_id.is_empty() {
             format!("https://api.modrinth.com/v2/version/{}", self.version_id)
-        } else {
+        } else if !self.project_id.is_empty() {
             format!("https://api.modrinth.com/v2/project/{}", self.project_id)
+        } else {
+            String::new()
         }
     }
 }
@@ -580,4 +587,159 @@ pub fn judge_scan(
         ModVerdict::NeedsAPerson
     };
     (verdict, summary)
+}
+
+
+/// Execution side on which a mod runs (`client`, `server`, `both`, or `either one`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModSide {
+    Client,
+    Server,
+    Both,
+    Either,
+}
+
+impl ModSide {
+    pub fn label(self) -> &'static str {
+        match self {
+            ModSide::Client => "Client",
+            ModSide::Server => "Server",
+            ModSide::Both => "Both",
+            ModSide::Either => "Either one",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ModSide::Client => "client",
+            ModSide::Server => "server",
+            ModSide::Both => "both",
+            ModSide::Either => "either",
+        }
+    }
+
+    /// Deterministic sort rank (`Client` -> `Server` -> `Both` -> `Either one`).
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            ModSide::Client => 0,
+            ModSide::Server => 1,
+            ModSide::Both => 2,
+            ModSide::Either => 3,
+        }
+    }
+
+    /// Parse a side from JAR `environment` (`"client"`, `"server"`, `"both"`, `"*"`, etc.).
+    pub fn from_env(env: &str) -> Self {
+        match env.trim().to_ascii_lowercase().as_str() {
+            "client" | "client_only" | "client-only" => ModSide::Client,
+            "server" | "server_only" | "server-only" | "dedicated_server" => ModSide::Server,
+            "both" | "client_and_server" | "required" => ModSide::Both,
+            _ => ModSide::Either,
+        }
+    }
+
+    /// Classify a Modrinth project's `client_side` / `server_side` fields
+    /// (`"required"`, `"optional"`, `"unsupported"`).
+    pub fn from_modrinth_sides(client_side: &str, server_side: &str) -> Self {
+        let c = client_side.trim().to_ascii_lowercase();
+        let s = server_side.trim().to_ascii_lowercase();
+        let c_unsup = c == "unsupported";
+        let s_unsup = s == "unsupported";
+        if !c_unsup && s_unsup {
+            ModSide::Client
+        } else if c_unsup && !s_unsup {
+            ModSide::Server
+        } else if c == "required" && s == "required" {
+            ModSide::Both
+        } else {
+            ModSide::Either
+        }
+    }
+}
+
+impl ModScanRecord {
+    /// Resolved side on which this mod runs, preferring Modrinth side metadata when present.
+    pub fn side(&self) -> ModSide {
+        if !self.manifest.side_hint.trim().is_empty() {
+            ModSide::from_env(&self.manifest.side_hint)
+        } else {
+            ModSide::from_env(&self.environment)
+        }
+    }
+}
+
+/// An existing finished rewrite/port listed in Hopper's `ports/` directory (matching `usehopper.dev`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExistingRewrite {
+    pub id: String,
+    pub original_modrinth: String,
+    pub original_name: String,
+    pub registry: String,
+    pub name: String,
+    pub builds: String,
+    pub ported_by: String,
+    pub tested: String,
+    pub notes: String,
+}
+
+impl ExistingRewrite {
+    /// Display name for the finished Horizon rewrite.
+    pub fn display_name(&self) -> &str {
+        if self.name.is_empty() {
+            &self.registry
+        } else {
+            &self.name
+        }
+    }
+
+    /// Direct URL to the Horizon mod registry entry (matching `usehopper.dev`).
+    pub fn registry_url(&self) -> String {
+        format!(
+            "https://gitlab.com/horizon-rust/horizon-mods/-/blob/main/mods/{}.toml",
+            self.registry
+        )
+    }
+}
+
+/// Load all finished Horizon ports/rewrites from Hopper's `ports/` directory.
+pub fn load_existing_rewrites(ports_dir: &std::path::Path) -> Vec<ExistingRewrite> {
+    let Ok(ports) = hopper_core::ports::Ports::load(ports_dir) else {
+        return Vec::new();
+    };
+    ports
+        .ports
+        .into_iter()
+        .map(|p| ExistingRewrite {
+            id: p.id,
+            original_modrinth: p.original.modrinth,
+            original_name: p.original.name,
+            registry: p.horizon.registry,
+            name: p.horizon.name,
+            builds: p.horizon.builds,
+            ported_by: p.info.ported_by,
+            tested: p.info.tested,
+            notes: p.info.notes,
+        })
+        .collect()
+}
+
+/// Find any existing Horizon rewrites matching a scanned mod (by Modrinth slug, mod ID, or name).
+pub fn find_existing_rewrites<'a>(
+    rewrites: &'a [ExistingRewrite],
+    record: &ModScanRecord,
+) -> Vec<&'a ExistingRewrite> {
+    rewrites
+        .iter()
+        .filter(|r| {
+            let slug_match = !record.manifest.slug.is_empty()
+                && r.original_modrinth.eq_ignore_ascii_case(&record.manifest.slug);
+            let id_match = !record.mod_id.is_empty()
+                && r.original_modrinth.eq_ignore_ascii_case(&record.mod_id);
+            let name_match = !r.original_name.is_empty()
+                && !record.name.is_empty()
+                && r.original_name.eq_ignore_ascii_case(&record.name);
+            slug_match || id_match || name_match
+        })
+        .collect()
 }

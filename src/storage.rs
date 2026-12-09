@@ -37,6 +37,11 @@ impl AppPaths {
         self.hopper_repo_dir().join("library")
     }
 
+    /// Path to Hopper's finished ports/rewrites directory (`hopper/ports`).
+    pub fn hopper_ports_dir(&self) -> PathBuf {
+        self.hopper_repo_dir().join("ports")
+    }
+
     /// Directory holding locally cached release JARs (`jars/`).
     pub fn jars_dir(&self) -> PathBuf {
         self.root.join("jars")

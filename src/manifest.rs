@@ -1,16 +1,8 @@
-//! Manifest loader for bundled `modrinth-scan-report.csv` and user-imported CSV/JSON files.
+//! Manifest loader for user-imported CSV/JSON files.
 
 use crate::model::ModManifestEntry;
 use anyhow::{Context, Result};
 use std::path::Path;
-
-/// Bundled 128-release Modrinth audit manifest.
-pub const BUNDLED_MANIFEST_CSV: &str = include_str!("../data/modrinth-scan-report.csv");
-
-/// Parse the bundled 128-release CSV manifest.
-pub fn load_bundled_manifest() -> Result<Vec<ModManifestEntry>> {
-    parse_manifest_csv(BUNDLED_MANIFEST_CSV)
-}
 
 /// Load a manifest from a `.csv` or `.json` file on disk.
 pub fn load_manifest_from_path(path: &Path) -> Result<Vec<ModManifestEntry>> {
@@ -61,6 +53,7 @@ pub fn parse_manifest_csv(csv_text: &str) -> Result<Vec<ModManifestEntry>> {
     let idx_source_url = col(&["source_url", "repo_url", "repository"]);
     let idx_api_url = col(&["api_version_url", "api_url"]);
     let idx_download_url = col(&["download_url", "file_url", "jar_url"]);
+    let idx_side = col(&["side", "side_hint", "environment"]);
 
     let get = |rec: &csv::StringRecord, idx: Option<usize>| -> String {
         idx.and_then(|i| rec.get(i))
@@ -101,6 +94,7 @@ pub fn parse_manifest_csv(csv_text: &str) -> Result<Vec<ModManifestEntry>> {
             source_url: get(&rec, idx_source_url),
             api_version_url: get(&rec, idx_api_url),
             download_url: get(&rec, idx_download_url),
+            side_hint: get(&rec, idx_side),
         });
     }
 

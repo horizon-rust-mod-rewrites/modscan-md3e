@@ -1,12 +1,16 @@
-//! Material 3 Expressive modal dialog for adding custom mods via Modrinth, Direct URL, or Local JAR.
+//! Material 3 Expressive modal dialog for adding custom mods via Modrinth, Direct URL, or multiple Local JARs.
 
 use super::{ModScanApp, SnackbarNotice, sym_icon};
-use gpui::{Context, Entity, IntoElement, PathPromptOptions, SharedString, Styled, Window, div, prelude::*};
+use gpui::{
+    Context, Entity, IntoElement, PathPromptOptions, SharedString, Styled, Window, div, prelude::*,
+};
 use gpui_kit::base::input::InputState;
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::prelude::*;
-use modscan_md3e::custom_mod::{CustomModSource, add_and_scan_custom_mod};
-use modscan_md3e::model::TargetKind;
+use modscan_md3e::custom_mod::{
+    CustomModSource, add_and_scan_custom_batch, parse_jar_paths_input,
+};
+use modscan_md3e::model::{TargetKind, load_existing_rewrites};
 use modscan_md3e::storage::save_scan_cache_atomic;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -84,6 +88,7 @@ pub struct AddModDialogState {
     pub url_input: Entity<InputState>,
     pub jar_path_input: Entity<InputState>,
     pub title_input: Entity<InputState>,
+    pub selected_jars: Vec<PathBuf>,
 }
 
 impl AddModDialogState {
@@ -96,7 +101,8 @@ impl AddModDialogState {
             InputState::new(window, cx).placeholder("https://example.com/mods/my-mod-1.0.0.jar")
         });
         let jar_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/path/to/my-mod.jar (or click Browse)")
+            InputState::new(window, cx)
+                .placeholder("Path(s) separated by ';' (or click Browse to pick multiple JARs)")
         });
         let title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional (auto-detected from JAR metadata)")
@@ -113,6 +119,7 @@ impl AddModDialogState {
             url_input,
             jar_path_input,
             title_input,
+            selected_jars: Vec::new(),
         }
     }
 }
@@ -135,24 +142,29 @@ impl ModScanApp {
         cx.notify();
     }
 
-    pub fn browse_local_jar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn browse_local_jars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Select a Minecraft mod .jar file".into()),
+            multiple: true,
+            prompt: Some("Select one or more Minecraft mod .jar files".into()),
         });
         let jar_input = self.add_dialog.jar_path_input.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(path) = paths.into_iter().next()
+                && !paths.is_empty()
             {
-                let path_str = path.to_string_lossy().to_string();
+                let joined = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 let _ = cx.update(|window, cx| {
                     jar_input.update(cx, |input, cx| {
-                        input.set_value(path_str, window, cx);
+                        input.set_value(joined, window, cx);
                     });
                     let _ = this.update(cx, |app, cx| {
+                        app.add_dialog.selected_jars = paths;
                         app.add_dialog.error = None;
                         cx.notify();
                     });
@@ -162,6 +174,14 @@ impl ModScanApp {
         .detach();
     }
 
+    pub fn clear_selected_jars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_dialog.selected_jars.clear();
+        self.add_dialog
+            .jar_path_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
     pub fn submit_add_mod(&mut self, cx: &mut Context<Self>) {
         if self.add_dialog.busy {
             return;
@@ -169,7 +189,13 @@ impl ModScanApp {
 
         let source = match self.add_dialog.mode {
             AddModMode::Modrinth => {
-                let raw = self.add_dialog.modrinth_input.read(cx).value().trim().to_string();
+                let raw = self
+                    .add_dialog
+                    .modrinth_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
                 if raw.is_empty() {
                     self.add_dialog.error =
                         Some("Enter a Modrinth URL, project slug, or project ID.".into());
@@ -182,7 +208,13 @@ impl ModScanApp {
                 }
             }
             AddModMode::DirectUrl => {
-                let url = self.add_dialog.url_input.read(cx).value().trim().to_string();
+                let url = self
+                    .add_dialog
+                    .url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
                 if url.is_empty() {
                     self.add_dialog.error = Some("Enter a direct .jar download URL.".into());
                     cx.notify();
@@ -196,37 +228,59 @@ impl ModScanApp {
                 }
             }
             AddModMode::LocalJar => {
-                let raw = self.add_dialog.jar_path_input.read(cx).value().trim().to_string();
-                if raw.is_empty() {
+                let raw = self.add_dialog.jar_path_input.read(cx).value().to_string();
+                let parsed_paths = parse_jar_paths_input(&raw);
+                let jar_paths = if !parsed_paths.is_empty() {
+                    parsed_paths
+                } else {
+                    self.add_dialog.selected_jars.clone()
+                };
+                if jar_paths.is_empty() {
                     self.add_dialog.error =
-                        Some("Choose or enter a path to a local .jar file.".into());
+                        Some("Choose or enter one or more local .jar file paths.".into());
                     cx.notify();
                     return;
                 }
-                let title = non_empty(self.add_dialog.title_input.read(cx).value().as_ref());
-                CustomModSource::LocalJar {
-                    path: PathBuf::from(raw),
-                    title,
-                    license: None,
+                if jar_paths.len() == 1 {
+                    let title = non_empty(self.add_dialog.title_input.read(cx).value().as_ref());
+                    CustomModSource::LocalJar {
+                        path: jar_paths.into_iter().next().unwrap(),
+                        title,
+                        license: None,
+                    }
+                } else {
+                    CustomModSource::LocalJars {
+                        paths: jar_paths,
+                        license: None,
+                    }
                 }
             }
         };
 
-        let status_label = match self.add_dialog.mode {
-            AddModMode::Modrinth => "Fetching release from Modrinth and scanning with Hopper...",
-            AddModMode::DirectUrl => "Downloading JAR and scanning with Hopper...",
-            AddModMode::LocalJar => "Reading local JAR and scanning with Hopper...",
+        let status_label = match &source {
+            CustomModSource::Modrinth { .. } => {
+                "Fetching release from Modrinth and scanning with Hopper...".to_string()
+            }
+            CustomModSource::DirectUrl { .. } => {
+                "Downloading JAR and scanning with Hopper...".to_string()
+            }
+            CustomModSource::LocalJar { .. } => {
+                "Reading local JAR and scanning with Hopper...".to_string()
+            }
+            CustomModSource::LocalJars { paths, .. } => {
+                format!("Scanning {} local JARs in parallel with Hopper...", paths.len())
+            }
         };
 
         self.add_dialog.busy = true;
         self.add_dialog.error = None;
-        self.add_dialog.status_text = Some(status_label.into());
+        self.add_dialog.status_text = Some(status_label);
         cx.notify();
 
         let paths = self.paths.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let res = add_and_scan_custom_mod(&paths, source);
+            let res = add_and_scan_custom_batch(&paths, source);
             let _ = tx.send(res);
         });
 
@@ -236,37 +290,46 @@ impl ModScanApp {
                     .timer(Duration::from_millis(80))
                     .await;
                 match rx.try_recv() {
-                    Ok(Ok(added)) => {
+                    Ok(Ok(batch)) => {
                         let _ = this.update(cx, |app, cx| {
-                            let slug = added.manifest.slug.clone();
-                            let title = added.manifest.title.clone();
-                            let h_verdict = added.horizon.verdict.label();
-                            let s_verdict = added.sunrise.verdict.label();
-
-                            // Upsert into active manifest
-                            if let Some(existing) =
-                                app.manifest.iter_mut().find(|m| m.slug == slug)
-                            {
-                                *existing = added.manifest.clone();
-                            } else {
-                                app.manifest.push(added.manifest.clone());
-                            }
-
-                            // Update Hopper metadata if this initialized the library
-                            if let Some((sha, date)) = added.hopper_commit {
+                            if let Some((sha, date)) = batch.hopper_commit {
                                 app.horizon_cache.hopper_commit = sha.clone();
                                 app.horizon_cache.hopper_commit_date = date.clone();
                                 app.sunrise_cache.hopper_commit = sha;
                                 app.sunrise_cache.hopper_commit_date = date;
                             }
-                            if added.library_entry_count > 0 {
-                                app.horizon_cache.library_entry_count = added.library_entry_count;
-                                app.sunrise_cache.library_entry_count = added.library_entry_count;
+                            if batch.library_entry_count > 0 {
+                                app.horizon_cache.library_entry_count = batch.library_entry_count;
+                                app.sunrise_cache.library_entry_count = batch.library_entry_count;
                             }
 
-                            // Upsert scan records into both Horizon & Sunrise caches
-                            upsert_scan_record(&mut app.horizon_cache.mods, added.horizon);
-                            upsert_scan_record(&mut app.sunrise_cache.mods, added.sunrise);
+                            let count = batch.added.len();
+                            let err_count = batch.errors.len();
+                            let first_slug = batch.added.first().map(|a| a.manifest.slug.clone());
+                            let single_summary = if count == 1 {
+                                let a = &batch.added[0];
+                                Some(format!(
+                                    "Added & scanned '{}' ({} on Horizon • {} on Sunrise)",
+                                    a.manifest.title,
+                                    a.horizon.verdict.label(),
+                                    a.sunrise.verdict.label()
+                                ))
+                            } else {
+                                None
+                            };
+
+                            for added in batch.added {
+                                let slug = added.manifest.slug.clone();
+                                if let Some(existing) =
+                                    app.manifest.iter_mut().find(|m| m.slug == slug)
+                                {
+                                    *existing = added.manifest.clone();
+                                } else {
+                                    app.manifest.push(added.manifest.clone());
+                                }
+                                upsert_scan_record(&mut app.horizon_cache.mods, added.horizon);
+                                upsert_scan_record(&mut app.sunrise_cache.mods, added.sunrise);
+                            }
 
                             let _ = save_scan_cache_atomic(
                                 &app.paths.scan_cache_path(TargetKind::Horizon),
@@ -277,18 +340,32 @@ impl ModScanApp {
                                 &app.sunrise_cache,
                             );
 
+                            app.existing_rewrites =
+                                load_existing_rewrites(&app.paths.hopper_ports_dir());
+
                             app.add_dialog.busy = false;
                             app.add_dialog.status_text = None;
                             app.add_dialog.error = None;
                             app.add_dialog.open = false;
+                            app.add_dialog.selected_jars.clear();
 
-                            app.selected_slug = Some(slug);
+                            if let Some(slug) = first_slug {
+                                app.selected_slug = Some(slug);
+                            }
                             app.recompute_diffs();
                             app.recompute_filtered(cx);
+
+                            let message = if let Some(msg) = single_summary {
+                                msg
+                            } else if err_count > 0 {
+                                format!(
+                                    "Added & scanned {count} JARs ({err_count} failed to scan)"
+                                )
+                            } else {
+                                format!("Added & scanned {count} local JARs")
+                            };
                             app.snackbar = Some(SnackbarNotice {
-                                message: format!(
-                                    "Added & scanned '{title}' ({h_verdict} on Horizon · {s_verdict} on Sunrise)"
-                                ),
+                                message,
                                 retry_update: false,
                             });
                             cx.notify();
@@ -331,7 +408,7 @@ impl ModScanApp {
             .options([
                 ("modrinth", "Modrinth"),
                 ("direct_url", "Direct URL"),
-                ("local_jar", "Local JAR"),
+                ("local_jar", "Local JARs"),
             ])
             .selected(mode.id())
             .on_change(cx.listener(|this, val: &SharedString, _, cx| {
@@ -407,46 +484,88 @@ impl ModScanApp {
                         .label("Display name (optional)")
                         .disabled(busy),
                 ),
-            AddModMode::LocalJar => div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(rem(12.0))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_start()
-                        .gap(rem(8.0))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                TextField::new("add-local-jar-input", &dialog_state.jar_path_input)
-                                    .variant(TextFieldVariant::Outlined)
-                                    .label("Local .jar file path")
-                                    .supporting_text(
-                                        "Copied into local cache so Update Hopper re-scans it too.",
-                                    )
-                                    .disabled(busy),
-                            ),
-                        )
-                        .child(
-                            div().pt(rem(6.0)).child(
-                                material_button("browse-jar-btn", ButtonVariant::Tonal)
-                                    .icon(sym_icon("folder_open"))
+            AddModMode::LocalJar => {
+                let picked_count = dialog_state.selected_jars.len();
+                let multi_badge = if picked_count > 1 {
+                    Some(
+                        div()
+                            .px(rem(10.0))
+                            .py(rem(6.0))
+                            .rounded(rem(8.0))
+                            .bg(color(ColorRole::SECONDARY_CONTAINER))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(rem(8.0))
+                            .child(
+                                div()
+                                    .text_size(rem(12.0))
+                                    .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
+                                    .child(format!(
+                                        "{picked_count} JAR files selected for batch scan"
+                                    )),
+                            )
+                            .child(
+                                material_button("clear-jars-btn", ButtonVariant::Text)
+                                    .button_size(ButtonSize::ExtraSmall)
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.browse_local_jar(window, cx);
+                                        this.clear_selected_jars(window, cx);
                                     }))
-                                    .child("Browse"),
+                                    .child("Clear"),
                             ),
-                        ),
-                )
-                .child(
-                    TextField::new("add-jar-title-input", &dialog_state.title_input)
-                        .variant(TextFieldVariant::Outlined)
-                        .label("Display name (optional)")
-                        .disabled(busy),
-                ),
+                    )
+                } else {
+                    None
+                };
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(12.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(rem(8.0))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    TextField::new(
+                                        "add-local-jar-input",
+                                        &dialog_state.jar_path_input,
+                                    )
+                                    .variant(TextFieldVariant::Outlined)
+                                    .label("Local .jar file path(s)")
+                                    .supporting_text(
+                                        "Select multiple .jar files with Browse or separate paths with ';'.",
+                                    )
+                                    .disabled(busy),
+                                ),
+                            )
+                            .child(
+                                div().pt(rem(6.0)).child(
+                                    material_button("browse-jar-btn", ButtonVariant::Tonal)
+                                        .icon(sym_icon("folder_open"))
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.browse_local_jars(window, cx);
+                                        }))
+                                        .child("Browse"),
+                                ),
+                            ),
+                    )
+                    .children(multi_badge)
+                    .when(picked_count <= 1, |el| {
+                        el.child(
+                            TextField::new("add-jar-title-input", &dialog_state.title_input)
+                                .variant(TextFieldVariant::Outlined)
+                                .label("Display name (optional, single JAR)")
+                                .disabled(busy),
+                        )
+                    })
+            }
         };
 
         let progress_block = dialog_state.status_text.as_ref().map(|status| {
@@ -464,9 +583,10 @@ impl ModScanApp {
                 )
         });
 
-        let error_block = dialog_state.error.as_ref().map(|err| {
-            notice_banner("add-mod-error", NoticeKind::Danger, err.clone())
-        });
+        let error_block = dialog_state
+            .error
+            .as_ref()
+            .map(|err| notice_banner("add-mod-error", NoticeKind::Danger, err.clone()));
 
         let body = div()
             .w_full()
@@ -483,9 +603,9 @@ impl ModScanApp {
             .modal(dialog_state.open)
             .size(DialogSize::Medium)
             .icon(sym_icon("add_circle"))
-            .headline("Add mod to scan")
+            .headline("Add mods to scan")
             .supporting_text(
-                "Import any Fabric or NeoForge mod from Modrinth, a direct URL, or a local JAR to evaluate both Horizon and Sunrise.",
+                "Import Fabric or NeoForge mods from Modrinth, a direct URL, or one or more local JAR files to evaluate both Horizon and Sunrise.",
             )
             .content(body)
             .action(
@@ -526,7 +646,10 @@ fn upsert_scan_record(
     list: &mut Vec<modscan_md3e::model::ModScanRecord>,
     record: modscan_md3e::model::ModScanRecord,
 ) {
-    if let Some(existing) = list.iter_mut().find(|m| m.manifest.slug == record.manifest.slug) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|m| m.manifest.slug == record.manifest.slug)
+    {
         *existing = record;
     } else {
         list.push(record);

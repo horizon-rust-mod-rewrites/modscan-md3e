@@ -17,12 +17,12 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::{prelude::*, theme};
 use modscan_md3e::export::export_summary_csv;
 use modscan_md3e::model::{
-    AggregateStats, LicenseVerdict, MappingStatus, ModManifestEntry, ModScanRecord, ModVerdict,
-    ScanCache, TargetKind,
+    AggregateStats, ExistingRewrite, LicenseVerdict, MappingStatus, ModManifestEntry,
+    ModScanRecord, ModSide, ModVerdict, ScanCache, TargetKind, load_existing_rewrites,
 };
 use modscan_md3e::storage::{AppPaths, load_scan_cache};
 use modscan_md3e::updater::{UpdateProgress, run_update_pipeline};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -63,6 +63,16 @@ pub enum LicenseFilter {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SideFilter {
+    #[default]
+    All,
+    Client,
+    Server,
+    Both,
+    Either,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortBy {
     #[default]
     Coverage,
@@ -70,6 +80,7 @@ pub enum SortBy {
     Partial,
     Missing,
     Unknown,
+    Side,
     Name,
 }
 
@@ -81,6 +92,7 @@ impl SortBy {
             SortBy::Partial => "Partial",
             SortBy::Missing => "Missing",
             SortBy::Unknown => "Unknown",
+            SortBy::Side => "Side",
             SortBy::Name => "Name",
         }
     }
@@ -123,6 +135,7 @@ pub struct ModScanApp {
 
     pub horizon_cache: ScanCache,
     pub sunrise_cache: ScanCache,
+    pub existing_rewrites: Vec<ExistingRewrite>,
 
     pub navigator: Entity<PaneNavigator<String>>,
     pub selected_slug: Option<String>,
@@ -133,6 +146,7 @@ pub struct ModScanApp {
     pub verdict_filter: VerdictFilter,
     pub loader_filter: LoaderFilter,
     pub license_filter: LicenseFilter,
+    pub side_filter: SideFilter,
     pub diff_only: bool,
     pub sort_by: SortBy,
     pub sort_desc: bool,
@@ -150,6 +164,28 @@ pub struct ModScanApp {
     pub diff_slugs: HashMap<String, bool>,
 }
 
+/// Keeps a loaded scan cache aligned with the current user manifest so removed
+/// or legacy example mods never linger, and newly added manifest entries appear immediately.
+fn reconcile_cache(cache: &mut ScanCache, manifest: &[ModManifestEntry], target: TargetKind) {
+    let manifest_slugs: HashSet<&str> = manifest.iter().map(|m| m.slug.as_str()).collect();
+    cache
+        .mods
+        .retain(|m| manifest_slugs.contains(m.manifest.slug.as_str()));
+
+    let existing: HashSet<String> = cache
+        .mods
+        .iter()
+        .map(|m| m.manifest.slug.clone())
+        .collect();
+    for entry in manifest {
+        if !existing.contains(&entry.slug) {
+            cache
+                .mods
+                .push(ModScanRecord::pending(entry.clone(), target));
+        }
+    }
+}
+
 impl ModScanApp {
     pub fn new(
         paths: AppPaths,
@@ -157,19 +193,24 @@ impl ModScanApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let horizon_cache = load_scan_cache(&paths.scan_cache_path(TargetKind::Horizon))
+        let mut horizon_cache = load_scan_cache(&paths.scan_cache_path(TargetKind::Horizon))
             .ok()
             .flatten()
             .unwrap_or_else(|| ScanCache::from_manifest(&manifest, TargetKind::Horizon));
-        let sunrise_cache = load_scan_cache(&paths.scan_cache_path(TargetKind::Sunrise))
+        let mut sunrise_cache = load_scan_cache(&paths.scan_cache_path(TargetKind::Sunrise))
             .ok()
             .flatten()
             .unwrap_or_else(|| ScanCache::from_manifest(&manifest, TargetKind::Sunrise));
 
+        reconcile_cache(&mut horizon_cache, &manifest, TargetKind::Horizon);
+        reconcile_cache(&mut sunrise_cache, &manifest, TargetKind::Sunrise);
+
+        let existing_rewrites = load_existing_rewrites(&paths.hopper_ports_dir());
+
         let navigator = cx.new(|_| PaneNavigator::<String>::list_detail());
         let mod_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search mod name, slug, loader, or Fabric/MC class...")
+                .placeholder("Search mod name, slug, loader, side, or Fabric/MC class...")
         });
         let symbol_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter mapped symbols in this mod...")
@@ -201,6 +242,7 @@ impl ModScanApp {
             dark_mode: true,
             horizon_cache,
             sunrise_cache,
+            existing_rewrites,
             navigator,
             selected_slug,
             mod_search_input,
@@ -208,6 +250,7 @@ impl ModScanApp {
             verdict_filter: VerdictFilter::All,
             loader_filter: LoaderFilter::All,
             license_filter: LicenseFilter::All,
+            side_filter: SideFilter::All,
             diff_only: false,
             sort_by: SortBy::Coverage,
             sort_desc: true,
@@ -319,6 +362,17 @@ impl ModScanApp {
                     return false;
                 }
 
+                let side_ok = match self.side_filter {
+                    SideFilter::All => true,
+                    SideFilter::Client => m.side() == ModSide::Client,
+                    SideFilter::Server => m.side() == ModSide::Server,
+                    SideFilter::Both => m.side() == ModSide::Both,
+                    SideFilter::Either => m.side() == ModSide::Either,
+                };
+                if !side_ok {
+                    return false;
+                }
+
                 if self.diff_only
                     && !self
                         .diff_slugs
@@ -337,6 +391,7 @@ impl ModScanApp {
                     || m.manifest.slug.to_ascii_lowercase().contains(&query)
                     || m.mod_id.to_ascii_lowercase().contains(&query)
                     || m.loader.to_ascii_lowercase().contains(&query)
+                    || m.side().label().to_ascii_lowercase().contains(&query)
                     || m.mapped.iter().any(|api| {
                         api.fabric_class.to_ascii_lowercase().contains(&query)
                             || api
@@ -364,6 +419,11 @@ impl ModScanApp {
                 SortBy::Partial => a.partial_count().cmp(&b.partial_count()),
                 SortBy::Missing => a.missing_count().cmp(&b.missing_count()),
                 SortBy::Unknown => a.unknown_total().cmp(&b.unknown_total()),
+                SortBy::Side => a
+                    .side()
+                    .sort_rank()
+                    .cmp(&b.side().sort_rank())
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
                 SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
             };
             if self.sort_desc { ord.reverse() } else { ord }
@@ -485,6 +545,8 @@ impl ModScanApp {
                                 } => {
                                     app.horizon_cache = *horizon;
                                     app.sunrise_cache = *sunrise;
+                                    app.existing_rewrites =
+                                        load_existing_rewrites(&app.paths.hopper_ports_dir());
                                     app.updating = None;
                                     app.cancel_flag = None;
                                     app.recompute_diffs();
@@ -683,7 +745,11 @@ impl ModScanApp {
             .action(theme_btn)
     }
 
-    fn render_update_progress_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_update_progress_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         if let Some(banner) = &self.updating {
             let progress_el = match banner.fraction {
                 Some(frac) => progress("update-linear-progress", frac, window, cx),

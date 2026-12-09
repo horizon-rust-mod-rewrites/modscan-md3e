@@ -1,17 +1,54 @@
 //! High-performance virtualized mod list using GPUI `uniform_list`.
 
-use super::{ModScanApp, license_roles, verdict_roles};
+use super::{ModScanApp, license_roles, sym_icon, verdict_roles};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, StatefulInteractiveElement, Styled, div,
     prelude::*, px, uniform_list,
 };
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::prelude::*;
+use modscan_md3e::model::find_existing_rewrites;
 
 impl ModScanApp {
     pub fn render_virtualized_mod_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.filtered_indices.len();
         if count == 0 {
+            let empty_body = if self.manifest.is_empty() {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(rem(10.0))
+                    .child(
+                        div()
+                            .text_size(rem(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(ColorRole::ON_SURFACE))
+                            .child("No mods added yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(rem(12.5))
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .child("Add mods from Modrinth, a direct URL, or local JAR files."),
+                    )
+                    .child(
+                        material_button("empty-list-add-mod", ButtonVariant::Filled)
+                            .icon(sym_icon("add"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_add_mod_dialog(cx);
+                            }))
+                            .child("Add Mod"),
+                    )
+            } else {
+                div().child(
+                    div()
+                        .text_size(rem(14.0))
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child("No mods match the active search and filters."),
+                )
+            };
+
             return div()
                 .flex_1()
                 .size_full()
@@ -19,12 +56,7 @@ impl ModScanApp {
                 .items_center()
                 .justify_center()
                 .p(rem(24.0))
-                .child(
-                    div()
-                        .text_size(rem(14.0))
-                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                        .child("No mods match the active search and filters."),
-                )
+                .child(empty_body)
                 .into_any_element();
         }
 
@@ -40,6 +72,8 @@ impl ModScanApp {
                         let slug = record.manifest.slug.clone();
                         let selected = this.selected_slug.as_deref() == Some(slug.as_str());
                         let differs = this.diff_slugs.get(&slug).copied().unwrap_or(false);
+                        let has_rewrite =
+                            !find_existing_rewrites(&this.existing_rewrites, record).is_empty();
 
                         let (v_bg, v_fg) = verdict_roles(record.verdict);
                         let (l_bg, l_fg) = license_roles(record.license.verdict);
@@ -81,7 +115,7 @@ impl ModScanApp {
                                     .flex_col()
                                     .gap(rem(6.0))
                                     .child(
-                                        // Top row: Title + Verdict + License
+                                        // Top row: Title + Rewrite/Diff badges + Verdict + License
                                         div()
                                             .flex()
                                             .items_center()
@@ -101,6 +135,13 @@ impl ModScanApp {
                                                             .truncate()
                                                             .child(record.name.clone()),
                                                     )
+                                                    .when(has_rewrite, |el| {
+                                                        el.child(pill(
+                                                            "Rewritten",
+                                                            ColorRole::PRIMARY_CONTAINER,
+                                                            ColorRole::ON_PRIMARY_CONTAINER,
+                                                        ))
+                                                    })
                                                     .when(differs, |el| {
                                                         el.child(
                                                             div()
@@ -133,7 +174,7 @@ impl ModScanApp {
                                             ),
                                     )
                                     .child(
-                                        // Second row: Loader + Version + Compact D/P/M/U counts
+                                        // Second row: Loader + Version + Side + Compact D/P/M/U counts
                                         div()
                                             .flex()
                                             .items_center()
@@ -147,9 +188,10 @@ impl ModScanApp {
                                                     ))
                                                     .truncate()
                                                     .child(format!(
-                                                        "{} • {} • {:.0}%",
+                                                        "{} • {} • {} • {:.0}%",
                                                         record.normalized_loader(),
                                                         record.version,
+                                                        record.side().label(),
                                                         record.coverage_pct()
                                                     )),
                                             )
@@ -160,6 +202,7 @@ impl ModScanApp {
                                                     .text_color(color(
                                                         ColorRole::ON_SURFACE_VARIANT,
                                                     ))
+                                                    .flex_shrink_0()
                                                     .child(format!(
                                                         "{direct}D / {partial}P / {missing}M / {unknown}U"
                                                     )),
@@ -174,59 +217,49 @@ impl ModScanApp {
                                             .overflow_hidden()
                                             .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
                                             .flex()
-                                            .when(direct > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(gpui::relative(direct as f32 / total))
-                                                        .bg(color(ColorRole::PRIMARY)),
-                                                )
-                                            })
-                                            .when(partial > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(gpui::relative(partial as f32 / total))
-                                                        .bg(color(ColorRole::SECONDARY)),
-                                                )
-                                            })
-                                            .when(missing > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(gpui::relative(missing as f32 / total))
-                                                        .bg(color(ColorRole::ERROR)),
-                                                )
-                                            })
-                                            .when(unknown > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(gpui::relative(unknown as f32 / total))
-                                                        .bg(color(ColorRole::OUTLINE_VARIANT)),
-                                                )
-                                            }),
+                                            .child(bar_segment(
+                                                direct as f32 / total,
+                                                ColorRole::PRIMARY,
+                                            ))
+                                            .child(bar_segment(
+                                                partial as f32 / total,
+                                                ColorRole::SECONDARY,
+                                            ))
+                                            .child(bar_segment(
+                                                missing as f32 / total,
+                                                ColorRole::ERROR,
+                                            ))
+                                            .child(bar_segment(
+                                                unknown as f32 / total,
+                                                ColorRole::OUTLINE_VARIANT,
+                                            )),
                                     ),
                             )
-                            .into_any_element()
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             }),
         )
         .flex_1()
-        .w_full()
+        .size_full()
         .into_any_element()
     }
 }
 
-fn pill(label: &str, bg_role: ColorRole, fg_role: ColorRole) -> impl IntoElement {
+fn pill(label: &str, bg: ColorRole, fg: ColorRole) -> impl IntoElement {
     div()
         .px(rem(8.0))
         .py(rem(2.0))
         .rounded_full()
-        .bg(color(bg_role))
+        .bg(color(bg))
         .text_size(rem(10.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(color(fg_role))
+        .text_color(color(fg))
         .child(label.to_string())
+}
+
+fn bar_segment(fraction: f32, role: ColorRole) -> impl IntoElement {
+    if fraction <= 0.0 {
+        return div();
+    }
+    div().h_full().w(gpui::relative(fraction)).bg(color(role))
 }

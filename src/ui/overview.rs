@@ -1,6 +1,8 @@
-//! Overview KPI strip, live SearchField, Material FilterChips, and Sort selector.
+//! Overview KPI strip, live SearchField, Material FilterChips (Verdict, Side, Loader, License, Diff), and Sort selector.
 
-use super::{LicenseFilter, LoaderFilter, ModScanApp, SortBy, VerdictFilter, sym_icon};
+use super::{
+    LicenseFilter, LoaderFilter, ModScanApp, SideFilter, SortBy, VerdictFilter, sym_icon,
+};
 use gpui::{Context, FontWeight, IntoElement, Styled, div, prelude::*};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::prelude::*;
@@ -104,6 +106,59 @@ impl ModScanApp {
                     })),
             );
 
+        // Side Filter Chips (Client, Server, Both, Either one)
+        let side_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rem(6.0))
+            .child(filter_label("Side"))
+            .child(
+                FilterChip::new("sf-all", "All")
+                    .selected(self.side_filter == SideFilter::All)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.side_filter = SideFilter::All;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("sf-client", "Client")
+                    .selected(self.side_filter == SideFilter::Client)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.side_filter = SideFilter::Client;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("sf-server", "Server")
+                    .selected(self.side_filter == SideFilter::Server)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.side_filter = SideFilter::Server;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("sf-both", "Both")
+                    .selected(self.side_filter == SideFilter::Both)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.side_filter = SideFilter::Both;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("sf-either", "Either one")
+                    .selected(self.side_filter == SideFilter::Either)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.side_filter = SideFilter::Either;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            );
+
         // Loader + License + Diff Filter Chips
         let secondary_chips = div()
             .flex()
@@ -200,32 +255,35 @@ impl ModScanApp {
                     .items_center()
                     .gap(rem(4.0))
                     .child(filter_label("Sort"))
-                    .children([
-                        SortBy::Coverage,
-                        SortBy::Direct,
-                        SortBy::Partial,
-                        SortBy::Missing,
-                        SortBy::Unknown,
-                        SortBy::Name,
-                    ]
-                    .into_iter()
-                    .map(|sort_opt| {
-                        FilterChip::new(
-                            format!("sort-{}", sort_opt.label()),
-                            sort_opt.label(),
-                        )
-                        .selected(self.sort_by == sort_opt)
-                        .on_toggle(cx.listener(move |this, _, _, cx| {
-                            if this.sort_by == sort_opt {
-                                this.sort_desc = !this.sort_desc;
-                            } else {
-                                this.sort_by = sort_opt;
-                                this.sort_desc = !matches!(sort_opt, SortBy::Name);
-                            }
-                            this.recompute_filtered(cx);
-                            cx.notify();
-                        }))
-                    })),
+                    .children(
+                        [
+                            SortBy::Coverage,
+                            SortBy::Side,
+                            SortBy::Direct,
+                            SortBy::Partial,
+                            SortBy::Missing,
+                            SortBy::Unknown,
+                            SortBy::Name,
+                        ]
+                        .into_iter()
+                        .map(|sort_opt| {
+                            FilterChip::new(
+                                format!("sort-{}", sort_opt.label()),
+                                sort_opt.label(),
+                            )
+                            .selected(self.sort_by == sort_opt)
+                            .on_toggle(cx.listener(move |this, _, _, cx| {
+                                if this.sort_by == sort_opt {
+                                    this.sort_desc = !this.sort_desc;
+                                } else {
+                                    this.sort_by = sort_opt;
+                                    this.sort_desc = !matches!(sort_opt, SortBy::Name | SortBy::Side);
+                                }
+                                this.recompute_filtered(cx);
+                                cx.notify();
+                            }))
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -262,6 +320,7 @@ impl ModScanApp {
             );
 
         div()
+            .w_full()
             .p(rem(12.0))
             .flex()
             .flex_col()
@@ -270,47 +329,10 @@ impl ModScanApp {
             .child(kpi_row)
             .child(search_bar)
             .child(verdict_chips)
+            .child(side_chips)
             .child(secondary_chips)
             .child(sort_row)
     }
-}
-
-fn kpi_card(
-    title: &str,
-    value: String,
-    subtitle: String,
-    bg_role: ColorRole,
-    fg_role: ColorRole,
-) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w(rem(140.0))
-        .p(rem(10.0))
-        .rounded(rem(12.0))
-        .bg(color(bg_role))
-        .flex()
-        .flex_col()
-        .gap(rem(2.0))
-        .child(
-            div()
-                .text_size(rem(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color(fg_role))
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_size(rem(15.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(color(fg_role))
-                .child(value),
-        )
-        .child(
-            div()
-                .text_size(rem(10.5))
-                .text_color(color(fg_role))
-                .child(subtitle),
-        )
 }
 
 fn filter_label(text: &str) -> impl IntoElement {
@@ -318,6 +340,45 @@ fn filter_label(text: &str) -> impl IntoElement {
         .text_size(rem(11.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-        .pr(rem(2.0))
+        .mr(rem(2.0))
         .child(text.to_string())
+}
+
+fn kpi_card(
+    title: &str,
+    value: String,
+    subtitle: String,
+    bg: ColorRole,
+    fg: ColorRole,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w(rem(130.0))
+        .p(rem(10.0))
+        .rounded(rem(12.0))
+        .bg(color(bg))
+        .flex()
+        .flex_col()
+        .gap(rem(2.0))
+        .child(
+            div()
+                .text_size(rem(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(fg))
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(rem(16.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(color(fg))
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(rem(10.5))
+                .text_color(color(fg))
+                .opacity(0.85)
+                .child(subtitle),
+        )
 }

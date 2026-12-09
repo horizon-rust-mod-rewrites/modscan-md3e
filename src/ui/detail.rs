@@ -9,7 +9,9 @@ use gpui::{
 };
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::prelude::*;
-use modscan_md3e::model::{MappedApi, MappingStatus, ModScanRecord};
+use modscan_md3e::model::{
+    ExistingRewrite, MappedApi, MappingStatus, ModScanRecord, find_existing_rewrites,
+};
 
 impl ModScanApp {
     pub fn render_detail_pane(
@@ -17,6 +19,42 @@ impl ModScanApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.manifest.is_empty() {
+            return div()
+                .size_full()
+                .p(rem(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(rem(12.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
+                .child(
+                    div()
+                        .text_size(rem(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(ColorRole::ON_SURFACE))
+                        .child("Ready to scan your mods"),
+                )
+                .child(
+                    div()
+                        .max_w(rem(420.0))
+                        .text_center()
+                        .text_size(rem(13.0))
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child("Add one or more local JAR files, a Modrinth project or version URL, or a direct JAR download link to inspect Horizon and Sunrise API compatibility."),
+                )
+                .child(
+                    material_button("detail-empty-add-mod-btn", ButtonVariant::Filled)
+                        .icon(sym_icon("add"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_add_mod_dialog(cx);
+                        }))
+                        .child("Add Mod"),
+                )
+                .into_any_element();
+        }
+
         let Some(record) = self.selected_record().cloned() else {
             return div()
                 .size_full()
@@ -39,6 +77,9 @@ impl ModScanApp {
         let differs = other_record
             .as_ref()
             .is_some_and(|o| record.differs_from(o));
+
+        let existing_rewrites = find_existing_rewrites(&self.existing_rewrites, &record);
+        let modrinth_url = record.manifest.effective_modrinth_url();
 
         let (v_bg, v_fg) = verdict_roles(record.verdict);
         let (l_bg, l_fg) = license_roles(record.license.verdict);
@@ -78,10 +119,10 @@ impl ModScanApp {
                                     .text_size(rem(12.0))
                                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
                                     .child(format!(
-                                        "{} • v{} • env: {} • {} classes • {} mixins",
+                                        "{} • v{} • Side: {} • {} classes • {} mixins",
                                         record.normalized_loader(),
                                         record.version,
-                                        record.environment,
+                                        record.side().label(),
                                         record.classes,
                                         record.mixins
                                     )),
@@ -90,8 +131,21 @@ impl ModScanApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(rem(6.0))
+                            .when(!modrinth_url.is_empty(), |el| {
+                                let url = modrinth_url.clone();
+                                el.child(
+                                    material_button("header-open-modrinth-btn", ButtonVariant::Tonal)
+                                        .button_size(ButtonSize::ExtraSmall)
+                                        .icon(sym_icon("open_in_new"))
+                                        .on_click(move |_, _, _| {
+                                            let _ = open::that(&url);
+                                        })
+                                        .child("Open in Modrinth"),
+                                )
+                            })
                             .child(detail_pill(record.verdict.label(), v_bg, v_fg))
                             .child(detail_pill(
                                 self.active_target.label(),
@@ -106,6 +160,13 @@ impl ModScanApp {
                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
                     .child(record.summary.clone()),
             );
+
+        // 1b. Existing Rewrite Banner(s) (usehopper.dev "Already on Horizon" parity)
+        let rewrite_cards: Vec<_> = existing_rewrites
+            .iter()
+            .enumerate()
+            .map(|(idx, rw)| render_existing_rewrite_card(idx, rw))
+            .collect();
 
         // 2. Coverage Meter & Legend + Inline Diff Pill
         let diff_pill = if differs {
@@ -479,6 +540,7 @@ impl ModScanApp {
                 ))
             })
             .child(header)
+            .children(rewrite_cards)
             .child(coverage_section)
             .child(MaterialDivider::new("detail-mid-divider"))
             .child(mapped_section)
@@ -488,6 +550,85 @@ impl ModScanApp {
             .child(footer)
             .into_any_element()
     }
+}
+
+fn render_existing_rewrite_card(idx: usize, rewrite: &ExistingRewrite) -> impl IntoElement {
+    let url = rewrite.registry_url();
+    let mut meta_parts = Vec::new();
+    if !rewrite.ported_by.trim().is_empty() {
+        meta_parts.push(format!("Ported by {}", rewrite.ported_by));
+    }
+    if !rewrite.builds.trim().is_empty() {
+        meta_parts.push(format!("Builds: {}", rewrite.builds));
+    }
+    if !rewrite.tested.trim().is_empty() {
+        meta_parts.push(format!("Tested: {}", rewrite.tested));
+    }
+    let meta_line = meta_parts.join(" • ");
+
+    div()
+        .p(rem(12.0))
+        .rounded(rem(12.0))
+        .bg(color(ColorRole::TERTIARY_CONTAINER))
+        .border_1()
+        .border_color(color(ColorRole::TERTIARY))
+        .flex()
+        .flex_col()
+        .gap(rem(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(rem(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rem(8.0))
+                        .child(detail_pill(
+                            "Already on Horizon",
+                            ColorRole::TERTIARY,
+                            ColorRole::ON_TERTIARY,
+                        ))
+                        .child(
+                            div()
+                                .text_size(rem(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                                .child(rewrite.display_name().to_string()),
+                        ),
+                )
+                .child(
+                    material_button(
+                        ("visit-rewrite-btn", idx),
+                        ButtonVariant::Filled,
+                    )
+                    .button_size(ButtonSize::ExtraSmall)
+                    .icon(sym_icon("open_in_new"))
+                    .on_click(move |_, _, _| {
+                        let _ = open::that(&url);
+                    })
+                    .child("Visit Existing Rewrite"),
+                ),
+        )
+        .when(!meta_line.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(rem(11.5))
+                    .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                    .child(meta_line),
+            )
+        })
+        .when(!rewrite.notes.trim().is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(rem(12.0))
+                    .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                    .child(rewrite.notes.clone()),
+            )
+        })
 }
 
 fn render_mapped_api_row(api: &MappedApi) -> impl IntoElement {
@@ -694,18 +835,32 @@ fn render_integrity_license_footer(
                     record.sha1.scanned_sha1.as_deref().unwrap_or("—"),
                 )),
         )
-        .child(
-            // External Links Row
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(rem(8.0))
-                .child(link_button("link-modrinth", "Modrinth Project", modrinth_url))
-                .child(link_button("link-release", "Exact Release", release_url))
-                .when(!source_url.is_empty(), |el| {
-                    el.child(link_button("link-source", "Source Repository", source_url))
-                })
-                .child(link_button("link-api", "Modrinth API JSON", api_url)),
+        .when(
+            !modrinth_url.is_empty()
+                || !release_url.is_empty()
+                || !source_url.is_empty()
+                || !api_url.is_empty(),
+            |el| {
+                el.child(
+                    // External Links Row
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(rem(8.0))
+                        .when(!modrinth_url.is_empty(), |row| {
+                            row.child(link_button("link-modrinth", "Modrinth Project", modrinth_url))
+                        })
+                        .when(!release_url.is_empty(), |row| {
+                            row.child(link_button("link-release", "Exact Release", release_url))
+                        })
+                        .when(!source_url.is_empty(), |row| {
+                            row.child(link_button("link-source", "Source Repository", source_url))
+                        })
+                        .when(!api_url.is_empty(), |row| {
+                            row.child(link_button("link-api", "Modrinth API JSON", api_url))
+                        }),
+                )
+            },
         )
 }
 
