@@ -606,3 +606,39 @@ notes = "Full voice chat rewrite."
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].registry, "earshot");
 }
+
+#[test]
+fn parse_modrinth_side_audit_csv_format() {
+    let csv = concat!(
+        "\u{feff}path,filename,local_sha1,modrinth_match_status,match_basis,side_classification,modrinth_environment,project_id,version_id,version_number,version_name,game_versions,loaders,modrinth_file_names,modrinth_file_sha1,matched_file_sha1,modrinth_project_url,modrinth_project_title,modrinth_source_url,source_code_url,source_code_url_status,source_code_url_basis,source_code_candidates,project_api_url,project_api_status,project_api_error,modrinth_version_url,api_evidence_url,fallback_source_title,fallback_source_url,static_side_classification,static_declared_side_metadata,notes\n",
+        "mods/sodium-fabric-0.6.jar,sodium-fabric-0.6.jar,aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,matched,sha1,client_only,client_only,AANobbMI,v1,0.6.0,Sodium 0.6.0,1.21.1,fabric; quilt,sodium-fabric-0.6.jar,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,https://modrinth.com/mod/sodium,Sodium,https://github.com/CaffeineMC/sodium,https://github.com/CaffeineMC/sodium,ok,modrinth,,https://api.modrinth.com/v2/project/AANobbMI,200,,https://modrinth.com/mod/sodium/version/v1,https://api.modrinth.com/v2/version/v1,,,,,note\n",
+        "mods/ferritecore-neoforge-7.0.jar,ferritecore-neoforge-7.0.jar,cccccccccccccccccccccccccccccccccccccccc,matched,sha1,both,client_or_server_prefers_both,uXXizFIs,v2,7.0.0,FerriteCore 7.0.0,1.21.1,fabric; forge; neoforge; quilt,ferritecore-neoforge-7.0.jar,dddddddddddddddddddddddddddddddddddddddd,dddddddddddddddddddddddddddddddddddddddd,https://modrinth.com/mod/ferrite-core,FerriteCore,https://github.com/malte0811/FerriteCore,https://github.com/malte0811/FerriteCore,ok,modrinth,,https://api.modrinth.com/v2/project/uXXizFIs,200,,https://modrinth.com/mod/ferrite-core/version/v2,https://api.modrinth.com/v2/version/v2,,,,,note\n",
+        "mods/spark-server.jar,spark-server.jar,eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee,matched,sha1,server_only,server_only_client_optional,l6YH9Als,v3,1.10.0,spark,1.21.1,neoforge,spark-server.jar,ffffffffffffffffffffffffffffffffffffffff,ffffffffffffffffffffffffffffffffffffffff,https://modrinth.com/mod/spark,spark,https://github.com/lucko/spark,https://github.com/lucko/spark,ok,modrinth,,https://api.modrinth.com/v2/project/l6YH9Als,200,,https://modrinth.com/mod/spark/version/v3,https://api.modrinth.com/v2/version/v3,,,,,note\n",
+    );
+
+    let entries = parse_manifest_csv(csv).expect("audit CSV parses");
+    assert_eq!(entries.len(), 3);
+
+    assert_eq!(entries[0].title, "Sodium");
+    assert_eq!(entries[0].slug, "sodium");
+    assert_eq!(entries[0].loader, "fabric");
+    assert_eq!(entries[0].sha1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    assert_eq!(entries[0].side_hint, "client");
+    assert_eq!(ModSide::from_env(&entries[0].side_hint), ModSide::Client);
+    assert_eq!(entries[0].release_url, "https://modrinth.com/mod/sodium/version/v1");
+    assert_eq!(entries[0].source_url, "https://github.com/CaffeineMC/sodium");
+
+    assert_eq!(entries[1].title, "FerriteCore");
+    assert_eq!(entries[1].loader, "neoforge");
+    assert_eq!(entries[1].side_hint, "either");
+    assert_eq!(ModSide::from_env(&entries[1].side_hint), ModSide::Either);
+
+    assert_eq!(entries[2].title, "spark");
+    assert_eq!(entries[2].loader, "neoforge");
+    assert_eq!(entries[2].side_hint, "server");
+    assert_eq!(ModSide::from_env(&entries[2].side_hint), ModSide::Server);
+
+    assert_eq!(ModSide::from_env("client_and_server"), ModSide::Both);
+    assert_eq!(ModSide::from_env("client_only_server_optional"), ModSide::Client);
+    assert_eq!(ModSide::from_env("client_or_server"), ModSide::Either);
+}
