@@ -16,6 +16,7 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::color::themes::{Contrast, ThemeId, ThemeMode};
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::{prelude::*, theme};
+use modscan_md3e::custom_mod::clear_user_mods;
 use modscan_md3e::export::export_summary_csv;
 use modscan_md3e::manifest::load_manifest_from_path;
 use modscan_md3e::model::{
@@ -161,6 +162,7 @@ pub struct ModScanApp {
     pub accordion: DetailAccordionState,
 
     pub add_dialog: AddModDialogState,
+    pub confirm_delete_all: bool,
 
     pub updating: Option<UpdateBannerState>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
@@ -272,6 +274,7 @@ impl ModScanApp {
             api_status_filter: ApiStatusFilter::All,
             accordion: DetailAccordionState::default(),
             add_dialog,
+            confirm_delete_all: false,
             updating: None,
             cancel_flag: None,
             snackbar: None,
@@ -476,6 +479,176 @@ impl ModScanApp {
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// Delete a single mod from the ledger, scan caches, and `user-manifest.json`.
+    pub fn delete_mod(&mut self, slug: &str, cx: &mut Context<Self>) {
+        if self.updating.is_some() {
+            return;
+        }
+        let mod_name = self
+            .active_cache()
+            .mods
+            .iter()
+            .find(|m| m.manifest.slug == slug)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| slug.to_string());
+
+        // Pick a fallback selection from the currently visible filtered list before removing
+        let next_selected = if self.selected_slug.as_deref() == Some(slug) {
+            let mods = &self.active_cache().mods;
+            let pos = self
+                .filtered_indices
+                .iter()
+                .position(|&idx| mods.get(idx).is_some_and(|m| m.manifest.slug == slug));
+            pos.and_then(|i| {
+                self.filtered_indices
+                    .get(i + 1)
+                    .or_else(|| i.checked_sub(1).and_then(|prev| self.filtered_indices.get(prev)))
+                    .and_then(|&idx| mods.get(idx))
+                    .map(|m| m.manifest.slug.clone())
+            })
+        } else {
+            self.selected_slug.clone()
+        };
+
+        let before = self.manifest.len();
+        self.manifest.retain(|m| m.slug != slug);
+        if self.manifest.len() == before {
+            return;
+        }
+
+        if let Err(err) = save_user_manifest_atomic(&self.paths.user_manifest_path(), &self.manifest) {
+            self.snackbar = Some(SnackbarNotice {
+                message: format!("Failed to save manifest after deleting {mod_name}: {err:#}"),
+                retry_update: false,
+            });
+            cx.notify();
+            return;
+        }
+
+        reconcile_cache(&mut self.horizon_cache, &self.manifest, TargetKind::Horizon);
+        reconcile_cache(&mut self.sunrise_cache, &self.manifest, TargetKind::Sunrise);
+        let _ = save_scan_cache_atomic(
+            &self.paths.scan_cache_path(TargetKind::Horizon),
+            &self.horizon_cache,
+        );
+        let _ = save_scan_cache_atomic(
+            &self.paths.scan_cache_path(TargetKind::Sunrise),
+            &self.sunrise_cache,
+        );
+
+        self.selected_slug = next_selected.or_else(|| {
+            self.active_cache()
+                .mods
+                .first()
+                .map(|m| m.manifest.slug.clone())
+        });
+        self.api_status_filter = ApiStatusFilter::All;
+        self.accordion = DetailAccordionState::default();
+        self.recompute_diffs();
+        self.recompute_filtered(cx);
+        self.snackbar = Some(SnackbarNotice {
+            message: format!("Removed {mod_name}."),
+            retry_update: false,
+        });
+        cx.notify();
+    }
+
+    pub fn request_delete_all(&mut self, cx: &mut Context<Self>) {
+        if self.updating.is_some() || self.manifest.is_empty() {
+            return;
+        }
+        self.confirm_delete_all = true;
+        cx.notify();
+    }
+
+    pub fn cancel_delete_all(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete_all = false;
+        cx.notify();
+    }
+
+    /// Delete every mod from the ledger, scan caches, and `user-manifest.json`.
+    pub fn confirm_and_delete_all(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete_all = false;
+        if self.updating.is_some() {
+            cx.notify();
+            return;
+        }
+        let removed = self.manifest.len();
+        if removed == 0 {
+            cx.notify();
+            return;
+        }
+
+        if let Err(err) = clear_user_mods(&self.paths) {
+            self.snackbar = Some(SnackbarNotice {
+                message: format!("Failed to clear mods: {err:#}"),
+                retry_update: false,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.manifest.clear();
+        self.horizon_cache.mods.clear();
+        self.sunrise_cache.mods.clear();
+        let _ = save_scan_cache_atomic(
+            &self.paths.scan_cache_path(TargetKind::Horizon),
+            &self.horizon_cache,
+        );
+        let _ = save_scan_cache_atomic(
+            &self.paths.scan_cache_path(TargetKind::Sunrise),
+            &self.sunrise_cache,
+        );
+
+        self.selected_slug = None;
+        self.filtered_indices.clear();
+        self.diff_slugs.clear();
+        self.api_status_filter = ApiStatusFilter::All;
+        self.accordion = DetailAccordionState::default();
+        self.snackbar = Some(SnackbarNotice {
+            message: format!(
+                "Removed all {removed} {}.",
+                if removed == 1 { "mod" } else { "mods" }
+            ),
+            retry_update: false,
+        });
+        cx.notify();
+    }
+
+    fn render_delete_all_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.manifest.len();
+        let dismiss_view = cx.entity();
+        MaterialDialog::new("delete-all-mods-dialog")
+            .modal(self.confirm_delete_all)
+            .size(DialogSize::Small)
+            .icon(sym_icon("delete_sweep"))
+            .headline("Delete all mods?")
+            .supporting_text(format!(
+                "This will remove all {count} {} from your list and clear their scan results. You can add or import them again anytime.",
+                if count == 1 { "mod" } else { "mods" }
+            ))
+            .action(
+                material_button("delete-all-cancel", ButtonVariant::Text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_delete_all(cx);
+                    }))
+                    .child("Cancel"),
+            )
+            .action(
+                material_button("delete-all-confirm", ButtonVariant::Filled)
+                    .icon(sym_icon("delete_forever"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_and_delete_all(cx);
+                    }))
+                    .child("Delete all"),
+            )
+            .on_dismiss(move |_, cx| {
+                dismiss_view.update(cx, |this, cx| {
+                    this.cancel_delete_all(cx);
+                });
+            })
     }
 
     /// Open a native file picker to upload/import a `.csv` or `.json` manifest file.
@@ -937,6 +1110,7 @@ impl Render for ModScanApp {
         };
 
         // Column 2: Dedicated full-height Mod List column
+        let is_updating = self.updating.is_some();
         let mod_list_header = div()
             .px(rem(12.0))
             .py(rem(8.0))
@@ -947,21 +1121,39 @@ impl Render for ModScanApp {
             .gap(rem(8.0))
             .child(
                 div()
-                    .text_size(rem(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(ColorRole::ON_SURFACE))
-                    .child(format!("Mods ({shown_mods} of {total_mods})")),
+                    .flex()
+                    .flex_col()
+                    .gap(rem(1.0))
+                    .child(
+                        div()
+                            .text_size(rem(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(ColorRole::ON_SURFACE))
+                            .child(format!("Mods ({shown_mods} of {total_mods})")),
+                    )
+                    .child(
+                        div()
+                            .text_size(rem(10.5))
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .child(format!(
+                                "Sorted by {} {}",
+                                self.sort_by.label(),
+                                if self.sort_desc { "↓" } else { "↑" }
+                            )),
+                    ),
             )
-            .child(
-                div()
-                    .text_size(rem(11.0))
-                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                    .child(format!(
-                        "Sorted by {} {}",
-                        self.sort_by.label(),
-                        if self.sort_desc { "↓" } else { "↑" }
-                    )),
-            );
+            .when(total_mods > 0, |el| {
+                el.child(
+                    material_button("delete-all-mods-btn", ButtonVariant::Text)
+                        .button_size(ButtonSize::ExtraSmall)
+                        .icon(sym_icon("delete_sweep"))
+                        .disabled(is_updating)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_delete_all(cx);
+                        }))
+                        .child("Delete all"),
+                )
+            });
 
         let list_pane = div()
             .size_full()
@@ -1025,6 +1217,7 @@ impl Render for ModScanApp {
             .child(self.render_update_progress_bar(window, cx))
             .child(main_workspace)
             .child(self.render_add_mod_dialog(cx))
+            .child(self.render_delete_all_dialog(cx))
             .children(snackbar_el)
     }
 }
