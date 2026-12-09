@@ -1,0 +1,42 @@
+[package]
+name = "modscan-md3e"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Material 3 Expressive native desktop compatibility ledger for Fabric/NeoForge mods using Hopper (Horizon & Sunrise)"
+license = "MIT"
+repository = "https://github.com/horizon-rust-mod-rewrites/modscan-md3e"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1"
+dirs = "6"
+gpui-kit = "0.13.0"
+gpui-kit-material = { version = "0.6", default-features = false, features = [
+    "adaptive",
+    "buttons",
+    "containment",
+    "dialogs",
+    "dynamic-color",
+    "embedded-symbols",
+    "feedback",
+    "inputs",
+    "menus",
+    "navigation",
+    "progress",
+    "selection",
+    "serde",
+] }
+hex = "0.4"
+hopper-core = { git = "https://github.com/hopper-rust/hopper" }
+open = "5"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
