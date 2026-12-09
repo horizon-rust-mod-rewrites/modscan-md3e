@@ -642,3 +642,25 @@ fn parse_modrinth_side_audit_csv_format() {
     assert_eq!(ModSide::from_env("client_only_server_optional"), ModSide::Client);
     assert_eq!(ModSide::from_env("client_or_server"), ModSide::Either);
 }
+
+#[test]
+fn clear_user_mods_removes_all_persisted_entries() {
+    use crate::custom_mod::clear_user_mods;
+    use crate::storage::{AppPaths, load_user_manifest, save_user_manifest_atomic};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(root.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure dirs");
+
+    let mut m1 = sample_manifest();
+    m1.slug = "mod-one".into();
+    let mut m2 = sample_manifest();
+    m2.slug = "mod-two".into();
+    save_user_manifest_atomic(&paths.user_manifest_path(), &[m1, m2]).expect("save");
+
+    assert_eq!(load_user_manifest(&paths.user_manifest_path()).unwrap().len(), 2);
+
+    let cleared = clear_user_mods(&paths).expect("clear");
+    assert_eq!(cleared, 2);
+    assert!(load_user_manifest(&paths.user_manifest_path()).unwrap().is_empty());
+}
