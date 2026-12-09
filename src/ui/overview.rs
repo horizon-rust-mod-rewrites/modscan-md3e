@@ -1,0 +1,323 @@
+//! Overview KPI strip, live SearchField, Material FilterChips, and Sort selector.
+
+use super::{LicenseFilter, LoaderFilter, ModScanApp, SortBy, VerdictFilter, sym_icon};
+use gpui::{Context, FontWeight, IntoElement, Styled, div, prelude::*};
+use gpui_kit_material::color::ColorRole;
+use gpui_kit_material::prelude::*;
+
+impl ModScanApp {
+    pub fn render_overview_and_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let stats = self.active_stats();
+        let target_label = self.active_target.label();
+
+        // Compact KPI summary cards
+        let kpi_row = div()
+            .flex()
+            .flex_wrap()
+            .gap(rem(8.0))
+            .child(kpi_card(
+                "Scanned",
+                format!("{}/{}", stats.scanned_mods, stats.total_mods),
+                format!("{} unsupported", stats.unsupported),
+                ColorRole::SURFACE_CONTAINER_LOW,
+                ColorRole::ON_SURFACE,
+            ))
+            .child(kpi_card(
+                "Easy / Partial",
+                format!("{} / {}", stats.easy, stats.partial),
+                format!(
+                    "{} needs person • {} stop",
+                    stats.needs_a_person, stats.cant_port
+                ),
+                ColorRole::PRIMARY_CONTAINER,
+                ColorRole::ON_PRIMARY_CONTAINER,
+            ))
+            .child(kpi_card(
+                &format!("{target_label} APIs"),
+                format!(
+                    "{}D • {}P • {}M",
+                    stats.total_direct, stats.total_partial, stats.total_missing
+                ),
+                format!(
+                    "{} unk classes • {} unk mixins",
+                    stats.total_unknown_classes, stats.total_unknown_mixins
+                ),
+                ColorRole::SECONDARY_CONTAINER,
+                ColorRole::ON_SECONDARY_CONTAINER,
+            ));
+
+        // Search Bar
+        let search_bar = SearchField::new(&self.mod_search_input)
+            .id("mod-ledger-search")
+            .density(SearchFieldDensity::Compact);
+
+        // Verdict Filter Chips
+        let verdict_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rem(6.0))
+            .child(filter_label("Verdict"))
+            .child(
+                FilterChip::new("vf-all", "All")
+                    .selected(self.verdict_filter == VerdictFilter::All)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.verdict_filter = VerdictFilter::All;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("vf-easy", "Easy")
+                    .selected(self.verdict_filter == VerdictFilter::Easy)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.verdict_filter = VerdictFilter::Easy;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("vf-partial", "Partial")
+                    .selected(self.verdict_filter == VerdictFilter::Partial)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.verdict_filter = VerdictFilter::Partial;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("vf-person", "Needs a person")
+                    .selected(self.verdict_filter == VerdictFilter::NeedsAPerson)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.verdict_filter = VerdictFilter::NeedsAPerson;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("vf-unsup", "Unsupported")
+                    .selected(self.verdict_filter == VerdictFilter::Unsupported)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.verdict_filter = VerdictFilter::Unsupported;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            );
+
+        // Loader + License + Diff Filter Chips
+        let secondary_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rem(6.0))
+            .child(filter_label("Loader"))
+            .child(
+                FilterChip::new("lf-all", "All")
+                    .selected(self.loader_filter == LoaderFilter::All)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.loader_filter = LoaderFilter::All;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("lf-fabric", "Fabric")
+                    .selected(self.loader_filter == LoaderFilter::Fabric)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.loader_filter = LoaderFilter::Fabric;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("lf-neoforge", "NeoForge")
+                    .selected(self.loader_filter == LoaderFilter::NeoForge)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.loader_filter = LoaderFilter::NeoForge;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(filter_label("License"))
+            .child(
+                FilterChip::new("lic-all", "All")
+                    .selected(self.license_filter == LicenseFilter::All)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.license_filter = LicenseFilter::All;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("lic-ok", "OK")
+                    .selected(self.license_filter == LicenseFilter::Ok)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.license_filter = LicenseFilter::Ok;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("lic-careful", "Careful")
+                    .selected(self.license_filter == LicenseFilter::Careful)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.license_filter = LicenseFilter::Careful;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("lic-stop", "Stop")
+                    .selected(self.license_filter == LicenseFilter::Stop)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.license_filter = LicenseFilter::Stop;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                FilterChip::new("diff-other", "Differs vs. other target")
+                    .selected(self.diff_only)
+                    .icon(sym_icon("compare_arrows"))
+                    .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                        this.diff_only = *on;
+                        this.recompute_filtered(cx);
+                        cx.notify();
+                    })),
+            );
+
+        // Sort Selector Row
+        let sort_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(rem(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(rem(4.0))
+                    .child(filter_label("Sort"))
+                    .children([
+                        SortBy::Coverage,
+                        SortBy::Direct,
+                        SortBy::Partial,
+                        SortBy::Missing,
+                        SortBy::Unknown,
+                        SortBy::Name,
+                    ]
+                    .into_iter()
+                    .map(|sort_opt| {
+                        FilterChip::new(
+                            format!("sort-{}", sort_opt.label()),
+                            sort_opt.label(),
+                        )
+                        .selected(self.sort_by == sort_opt)
+                        .on_toggle(cx.listener(move |this, _, _, cx| {
+                            if this.sort_by == sort_opt {
+                                this.sort_desc = !this.sort_desc;
+                            } else {
+                                this.sort_by = sort_opt;
+                                this.sort_desc = !matches!(sort_opt, SortBy::Name);
+                            }
+                            this.recompute_filtered(cx);
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rem(6.0))
+                    .child(
+                        div()
+                            .text_size(rem(11.5))
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .child(format!(
+                                "{} of {} mods",
+                                self.filtered_indices.len(),
+                                stats.total_mods
+                            )),
+                    )
+                    .child(
+                        IconButton::new(
+                            "sort-dir-btn",
+                            sym_icon(if self.sort_desc {
+                                "arrow_downward"
+                            } else {
+                                "arrow_upward"
+                            }),
+                            "Toggle sort direction",
+                        )
+                        .button_size(ButtonSize::ExtraSmall)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sort_desc = !this.sort_desc;
+                            this.recompute_filtered(cx);
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        div()
+            .p(rem(12.0))
+            .flex()
+            .flex_col()
+            .gap(rem(10.0))
+            .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
+            .child(kpi_row)
+            .child(search_bar)
+            .child(verdict_chips)
+            .child(secondary_chips)
+            .child(sort_row)
+    }
+}
+
+fn kpi_card(
+    title: &str,
+    value: String,
+    subtitle: String,
+    bg_role: ColorRole,
+    fg_role: ColorRole,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w(rem(140.0))
+        .p(rem(10.0))
+        .rounded(rem(12.0))
+        .bg(color(bg_role))
+        .flex()
+        .flex_col()
+        .gap(rem(2.0))
+        .child(
+            div()
+                .text_size(rem(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(fg_role))
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(rem(15.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(color(fg_role))
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(rem(10.5))
+                .text_color(color(fg_role))
+                .child(subtitle),
+        )
+}
+
+fn filter_label(text: &str) -> impl IntoElement {
+    div()
+        .text_size(rem(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+        .pr(rem(2.0))
+        .child(text.to_string())
+}

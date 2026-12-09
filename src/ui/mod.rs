@@ -1,0 +1,817 @@
+//! Root Material 3 Expressive GPUI application shell (`TopAppBar` + `PaneScaffold::list_detail` + `Snackbar`).
+
+mod detail;
+mod mod_list;
+mod overview;
+
+use gpui::{
+    App, Context, Entity, IntoElement, Render, SharedString, Styled, Window, div, prelude::*,
+};
+use gpui_kit::base::input::{InputEvent, InputState};
+use gpui_kit_material::color::ColorRole;
+use gpui_kit_material::color::themes::{Contrast, ThemeId, ThemeMode};
+use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::{prelude::*, theme};
+use modscan_md3e::export::export_summary_csv;
+use modscan_md3e::model::{
+    AggregateStats, LicenseVerdict, MappingStatus, ModManifestEntry, ModScanRecord, ModVerdict,
+    ScanCache, TargetKind,
+};
+use modscan_md3e::storage::{AppPaths, load_scan_cache};
+use modscan_md3e::updater::{UpdateProgress, run_update_pipeline};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// Helper to create a Material Symbols `Symbol` safely with fallback.
+pub fn sym_icon(name: &str) -> Symbol {
+    Symbol::named(name)
+        .or_else(|| Symbol::named("apps"))
+        .expect("fallback material symbol exists")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerdictFilter {
+    #[default]
+    All,
+    Easy,
+    Partial,
+    NeedsAPerson,
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoaderFilter {
+    #[default]
+    All,
+    Fabric,
+    NeoForge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LicenseFilter {
+    #[default]
+    All,
+    Ok,
+    Careful,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortBy {
+    #[default]
+    Coverage,
+    Direct,
+    Partial,
+    Missing,
+    Unknown,
+    Name,
+}
+
+impl SortBy {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortBy::Coverage => "Coverage %",
+            SortBy::Direct => "Direct",
+            SortBy::Partial => "Partial",
+            SortBy::Missing => "Missing",
+            SortBy::Unknown => "Unknown",
+            SortBy::Name => "Name",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApiStatusFilter {
+    #[default]
+    All,
+    Direct,
+    Partial,
+    Missing,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateBannerState {
+    pub label: String,
+    pub fraction: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnackbarNotice {
+    pub message: String,
+    pub retry_update: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DetailAccordionState {
+    pub unknown_classes: bool,
+    pub unknown_mixins: bool,
+    pub compat_mixins: bool,
+    pub bundled_jars: bool,
+}
+
+pub struct ModScanApp {
+    pub paths: AppPaths,
+    pub manifest: Vec<ModManifestEntry>,
+    pub active_target: TargetKind,
+    pub dark_mode: bool,
+
+    pub horizon_cache: ScanCache,
+    pub sunrise_cache: ScanCache,
+
+    pub navigator: Entity<PaneNavigator<String>>,
+    pub selected_slug: Option<String>,
+
+    pub mod_search_input: Entity<InputState>,
+    pub symbol_search_input: Entity<InputState>,
+
+    pub verdict_filter: VerdictFilter,
+    pub loader_filter: LoaderFilter,
+    pub license_filter: LicenseFilter,
+    pub diff_only: bool,
+    pub sort_by: SortBy,
+    pub sort_desc: bool,
+
+    pub api_status_filter: ApiStatusFilter,
+    pub accordion: DetailAccordionState,
+
+    pub updating: Option<UpdateBannerState>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub snackbar: Option<SnackbarNotice>,
+
+    pub filtered_indices: Vec<usize>,
+    pub diff_slugs: HashMap<String, bool>,
+}
+
+impl ModScanApp {
+    pub fn new(
+        paths: AppPaths,
+        manifest: Vec<ModManifestEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let horizon_cache = load_scan_cache(&paths.scan_cache_path(TargetKind::Horizon))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ScanCache::from_manifest(&manifest, TargetKind::Horizon));
+        let sunrise_cache = load_scan_cache(&paths.scan_cache_path(TargetKind::Sunrise))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ScanCache::from_manifest(&manifest, TargetKind::Sunrise));
+
+        let navigator = cx.new(|_| PaneNavigator::<String>::list_detail());
+        let mod_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search mod name, slug, loader, or Fabric/MC class...")
+        });
+        let symbol_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter mapped symbols in this mod...")
+        });
+
+        // Subscribe to search inputs so typing refreshes filtering live
+        cx.subscribe(&mod_search_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.recompute_filtered(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&symbol_search_input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let selected_slug = horizon_cache.mods.first().map(|m| m.manifest.slug.clone());
+
+        let mut app = Self {
+            paths,
+            manifest,
+            active_target: TargetKind::Horizon,
+            dark_mode: true,
+            horizon_cache,
+            sunrise_cache,
+            navigator,
+            selected_slug,
+            mod_search_input,
+            symbol_search_input,
+            verdict_filter: VerdictFilter::All,
+            loader_filter: LoaderFilter::All,
+            license_filter: LicenseFilter::All,
+            diff_only: false,
+            sort_by: SortBy::Coverage,
+            sort_desc: true,
+            api_status_filter: ApiStatusFilter::All,
+            accordion: DetailAccordionState::default(),
+            updating: None,
+            cancel_flag: None,
+            snackbar: None,
+            filtered_indices: Vec::new(),
+            diff_slugs: HashMap::new(),
+        };
+        app.recompute_diffs();
+        app.recompute_filtered(cx);
+        app
+    }
+
+    pub fn active_cache(&self) -> &ScanCache {
+        match self.active_target {
+            TargetKind::Horizon => &self.horizon_cache,
+            TargetKind::Sunrise => &self.sunrise_cache,
+        }
+    }
+
+    pub fn other_cache(&self) -> &ScanCache {
+        match self.active_target {
+            TargetKind::Horizon => &self.sunrise_cache,
+            TargetKind::Sunrise => &self.horizon_cache,
+        }
+    }
+
+    pub fn active_stats(&self) -> AggregateStats {
+        AggregateStats::compute(&self.active_cache().mods)
+    }
+
+    pub fn selected_record(&self) -> Option<&ModScanRecord> {
+        let slug = self.selected_slug.as_deref()?;
+        self.active_cache()
+            .mods
+            .iter()
+            .find(|m| m.manifest.slug == slug)
+    }
+
+    pub fn other_target_record(&self, slug: &str) -> Option<&ModScanRecord> {
+        self.other_cache()
+            .mods
+            .iter()
+            .find(|m| m.manifest.slug == slug)
+    }
+
+    pub fn recompute_diffs(&mut self) {
+        let sunrise_map: HashMap<&str, &ModScanRecord> = self
+            .sunrise_cache
+            .mods
+            .iter()
+            .map(|m| (m.manifest.slug.as_str(), m))
+            .collect();
+        self.diff_slugs.clear();
+        for h in &self.horizon_cache.mods {
+            let differs = sunrise_map
+                .get(h.manifest.slug.as_str())
+                .is_some_and(|s| h.differs_from(s));
+            self.diff_slugs.insert(h.manifest.slug.clone(), differs);
+        }
+    }
+
+    pub fn recompute_filtered(&mut self, cx: &App) {
+        let query = self
+            .mod_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let mods = &self.active_cache().mods;
+
+        let mut indices: Vec<usize> = mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                let verdict_ok = match self.verdict_filter {
+                    VerdictFilter::All => true,
+                    VerdictFilter::Easy => m.verdict == ModVerdict::Easy,
+                    VerdictFilter::Partial => m.verdict == ModVerdict::Partial,
+                    VerdictFilter::NeedsAPerson => m.verdict == ModVerdict::NeedsAPerson,
+                    VerdictFilter::Unsupported => {
+                        matches!(m.verdict, ModVerdict::Unsupported | ModVerdict::CantPort)
+                    }
+                };
+                if !verdict_ok {
+                    return false;
+                }
+
+                let loader_ok = match self.loader_filter {
+                    LoaderFilter::All => true,
+                    LoaderFilter::Fabric => m.loader.eq_ignore_ascii_case("fabric"),
+                    LoaderFilter::NeoForge => m.loader.eq_ignore_ascii_case("neoforge"),
+                };
+                if !loader_ok {
+                    return false;
+                }
+
+                let license_ok = match self.license_filter {
+                    LicenseFilter::All => true,
+                    LicenseFilter::Ok => m.license.verdict == LicenseVerdict::Ok,
+                    LicenseFilter::Careful => m.license.verdict == LicenseVerdict::Careful,
+                    LicenseFilter::Stop => m.license.verdict == LicenseVerdict::Stop,
+                };
+                if !license_ok {
+                    return false;
+                }
+
+                if self.diff_only
+                    && !self
+                        .diff_slugs
+                        .get(&m.manifest.slug)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    return false;
+                }
+
+                if query.is_empty() {
+                    return true;
+                }
+
+                m.name.to_ascii_lowercase().contains(&query)
+                    || m.manifest.slug.to_ascii_lowercase().contains(&query)
+                    || m.mod_id.to_ascii_lowercase().contains(&query)
+                    || m.loader.to_ascii_lowercase().contains(&query)
+                    || m.mapped.iter().any(|api| {
+                        api.fabric_class.to_ascii_lowercase().contains(&query)
+                            || api
+                                .fabric_member
+                                .as_deref()
+                                .is_some_and(|mem| mem.to_ascii_lowercase().contains(&query))
+                            || api.shown.to_ascii_lowercase().contains(&query)
+                    })
+                    || m.unknown
+                        .iter()
+                        .any(|u| u.class.to_ascii_lowercase().contains(&query))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        indices.sort_by(|&a_idx, &b_idx| {
+            let a = &mods[a_idx];
+            let b = &mods[b_idx];
+            let ord = match self.sort_by {
+                SortBy::Coverage => a
+                    .coverage_pct()
+                    .total_cmp(&b.coverage_pct())
+                    .then_with(|| a.direct_count().cmp(&b.direct_count())),
+                SortBy::Direct => a.direct_count().cmp(&b.direct_count()),
+                SortBy::Partial => a.partial_count().cmp(&b.partial_count()),
+                SortBy::Missing => a.missing_count().cmp(&b.missing_count()),
+                SortBy::Unknown => a.unknown_total().cmp(&b.unknown_total()),
+                SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            };
+            if self.sort_desc { ord.reverse() } else { ord }
+        });
+
+        self.filtered_indices = indices;
+    }
+
+    pub fn set_target(&mut self, target: TargetKind, cx: &mut Context<Self>) {
+        if self.active_target != target {
+            self.active_target = target;
+            self.recompute_filtered(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark_mode = !self.dark_mode;
+        let mode = if self.dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let scheme = ThemeId::Ocean.scheme(mode, Contrast::Standard);
+        theme::init_component_theme(scheme, 1.0, cx);
+        cx.notify();
+    }
+
+    pub fn select_mod(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.selected_slug = Some(slug.clone());
+        self.api_status_filter = ApiStatusFilter::All;
+        self.accordion = DetailAccordionState::default();
+        self.navigator.update(cx, |nav, cx| {
+            nav.navigate_to(PaneRole::Primary, Some(slug));
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn start_update_hopper(&mut self, cx: &mut Context<Self>) {
+        if self.updating.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.updating = Some(UpdateBannerState {
+            label: "Starting Hopper update...".into(),
+            fraction: None,
+        });
+        self.snackbar = None;
+
+        let (tx, rx) = mpsc::channel::<UpdateProgress>();
+        let paths = self.paths.clone();
+        let manifest = self.manifest.clone();
+        let prev_h = Some(self.horizon_cache.clone());
+        let prev_s = Some(self.sunrise_cache.clone());
+
+        std::thread::spawn(move || {
+            run_update_pipeline(paths, manifest, prev_h, prev_s, cancel, tx);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                let mut drained = Vec::new();
+                while let Ok(msg) = rx.try_recv() {
+                    drained.push(msg);
+                }
+
+                let mut finished = false;
+                if !drained.is_empty() {
+                    let _ = this.update(cx, |app, cx| {
+                        for msg in drained {
+                            match msg {
+                                UpdateProgress::Stage { label, fraction } => {
+                                    app.updating = Some(UpdateBannerState { label, fraction });
+                                }
+                                UpdateProgress::Downloading {
+                                    done,
+                                    total,
+                                    current_mod,
+                                } => {
+                                    let frac = if total > 0 {
+                                        Some((done as f32 / total as f32) * 0.45)
+                                    } else {
+                                        None
+                                    };
+                                    app.updating = Some(UpdateBannerState {
+                                        label: format!(
+                                            "Downloading JARs ({done}/{total}): {current_mod}"
+                                        ),
+                                        fraction: frac,
+                                    });
+                                }
+                                UpdateProgress::Scanning {
+                                    done,
+                                    total,
+                                    current_mod,
+                                } => {
+                                    let frac = if total > 0 {
+                                        Some(0.45 + (done as f32 / total as f32) * 0.52)
+                                    } else {
+                                        None
+                                    };
+                                    app.updating = Some(UpdateBannerState {
+                                        label: format!(
+                                            "Scanning Horizon & Sunrise ({done}/{total}): {current_mod}"
+                                        ),
+                                        fraction: frac,
+                                    });
+                                }
+                                UpdateProgress::Completed {
+                                    horizon,
+                                    sunrise,
+                                    diff,
+                                } => {
+                                    app.horizon_cache = *horizon;
+                                    app.sunrise_cache = *sunrise;
+                                    app.updating = None;
+                                    app.cancel_flag = None;
+                                    app.recompute_diffs();
+                                    app.recompute_filtered(cx);
+                                    app.snackbar = Some(SnackbarNotice {
+                                        message: format!(
+                                            "Hopper updated to {} ({} mappings) — {} Horizon / {} Sunrise mods changed",
+                                            diff.commit_sha,
+                                            diff.total_mappings,
+                                            diff.horizon_changed,
+                                            diff.sunrise_changed
+                                        ),
+                                        retry_update: false,
+                                    });
+                                    finished = true;
+                                }
+                                UpdateProgress::Cancelled => {
+                                    app.updating = None;
+                                    app.cancel_flag = None;
+                                    app.snackbar = Some(SnackbarNotice {
+                                        message: "Hopper update cancelled. Cached data preserved."
+                                            .into(),
+                                        retry_update: true,
+                                    });
+                                    finished = true;
+                                }
+                                UpdateProgress::Failed(err) => {
+                                    app.updating = None;
+                                    app.cancel_flag = None;
+                                    app.snackbar = Some(SnackbarNotice {
+                                        message: format!(
+                                            "Update failed (cached data intact): {err}"
+                                        ),
+                                        retry_update: true,
+                                    });
+                                    finished = true;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    pub fn cancel_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(banner) = &mut self.updating {
+            banner.label = "Cancelling update...".into();
+        }
+        cx.notify();
+    }
+
+    pub fn export_current_csv(&mut self, cx: &mut Context<Self>) {
+        let target = self.active_target;
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let out_path = self
+            .paths
+            .exports_dir()
+            .join(format!("modscan-{}-{ts}.csv", target.id()));
+        match export_summary_csv(&out_path, target, &self.active_cache().mods) {
+            Ok(count) => {
+                self.snackbar = Some(SnackbarNotice {
+                    message: format!(
+                        "Exported {count} {} mods to {}",
+                        target.label(),
+                        out_path.display()
+                    ),
+                    retry_update: false,
+                });
+            }
+            Err(err) => {
+                self.snackbar = Some(SnackbarNotice {
+                    message: format!("CSV export failed: {err:#}"),
+                    retry_update: false,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cache = self.active_cache();
+        let commit_badge = format!(
+            "Hopper {} ({})",
+            cache.hopper_commit, cache.hopper_commit_date
+        );
+        let is_updating = self.updating.is_some();
+
+        let selected_differs = self
+            .selected_slug
+            .as_deref()
+            .and_then(|s| self.diff_slugs.get(s).copied())
+            .unwrap_or(false);
+
+        let target_switch = ConnectedButtonGroup::new("target-segmented", "Target engine")
+            .segmented()
+            .options([("horizon", "Horizon"), ("sunrise", "Sunrise")])
+            .selected(self.active_target.id())
+            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
+                this.set_target(TargetKind::from_id(val.as_ref()), cx);
+            }));
+
+        let update_btn = material_button("update-hopper-btn", ButtonVariant::Tonal)
+            .icon(sym_icon("sync"))
+            .disabled(is_updating)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.start_update_hopper(cx);
+            }))
+            .child(if is_updating {
+                "Updating..."
+            } else {
+                "Update Hopper"
+            });
+
+        let export_btn = IconButton::new("export-csv-btn", sym_icon("download"), "Export CSV")
+            .variant(IconButtonVariant::Standard)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.export_current_csv(cx);
+            }));
+
+        let theme_icon = if self.dark_mode {
+            "light_mode"
+        } else {
+            "dark_mode"
+        };
+        let theme_btn = IconButton::new(
+            "toggle-theme-btn",
+            sym_icon(theme_icon),
+            "Toggle Light/Dark theme",
+        )
+        .variant(IconButtonVariant::Standard)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_theme(cx);
+        }));
+
+        let title_row = div()
+            .flex()
+            .items_center()
+            .gap(rem(10.0))
+            .child(
+                div()
+                    .text_size(rem(18.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(color(ColorRole::ON_SURFACE))
+                    .child("ModScan"),
+            )
+            .child(
+                div()
+                    .px(rem(10.0))
+                    .py(rem(3.0))
+                    .rounded_full()
+                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                    .text_size(rem(11.5))
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child(commit_badge),
+            )
+            .when(selected_differs, |el| {
+                el.child(
+                    div()
+                        .px(rem(8.0))
+                        .py(rem(2.0))
+                        .rounded_full()
+                        .bg(color(ColorRole::TERTIARY_CONTAINER))
+                        .text_size(rem(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                        .child("Selected mod differs across targets"),
+                )
+            });
+
+        TopAppBar::new("modscan-top-bar", TopAppBarVariant::Small)
+            .container(ColorRole::SURFACE_CONTAINER)
+            .title_content(title_row)
+            .action(target_switch)
+            .action(update_btn)
+            .action(export_btn)
+            .action(theme_btn)
+    }
+
+    fn render_update_progress_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if let Some(banner) = &self.updating {
+            let progress_el = match banner.fraction {
+                Some(frac) => progress("update-linear-progress", frac, window, cx),
+                None => indeterminate_progress("update-indeterminate-progress", cx),
+            };
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+                .child(progress_el)
+                .child(
+                    div()
+                        .px(rem(16.0))
+                        .py(rem(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rem(12.0))
+                        .child(
+                            div()
+                                .text_size(rem(12.0))
+                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                .child(banner.label.clone()),
+                        )
+                        .child(
+                            material_button("cancel-update-btn", ButtonVariant::Text)
+                                .button_size(ButtonSize::ExtraSmall)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_update(cx);
+                                }))
+                                .child("Cancel"),
+                        ),
+                )
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for ModScanApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let list_pane = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(color(ColorRole::SURFACE))
+            .child(self.render_overview_and_filters(cx))
+            .child(MaterialDivider::new("list-filter-divider"))
+            .child(self.render_virtualized_mod_list(cx));
+
+        let detail_pane = self.render_detail_pane(window, cx);
+
+        let scaffold = PaneScaffold::list_detail("modscan-list-detail", &self.navigator)
+            .preferred_width(PaneRole::Secondary, 500.0)
+            .drag_handle("Resize mod list and detail panes")
+            .pane(PaneRole::Secondary, "Mod compatibility list", list_pane)
+            .pane(PaneRole::Primary, "Mod API detail", detail_pane);
+
+        let dismiss_view = cx.entity();
+        let snackbar_el = self.snackbar.as_ref().map(|notice| {
+            let dismiss_view = dismiss_view.clone();
+            let mut bar = Snackbar::new("modscan-snackbar", notice.message.clone())
+                .open(true)
+                .on_dismiss(move |_, cx| {
+                    dismiss_view.update(cx, |this, cx| {
+                        this.snackbar = None;
+                        cx.notify();
+                    });
+                });
+            if notice.retry_update {
+                bar = bar.action(
+                    "Retry",
+                    cx.listener(|this, _, _, cx| {
+                        this.snackbar = None;
+                        this.start_update_hopper(cx);
+                    }),
+                );
+            }
+            bar
+        });
+
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color(ColorRole::SURFACE))
+            .text_color(color(ColorRole::ON_SURFACE))
+            .child(self.render_top_bar(cx))
+            .child(self.render_update_progress_bar(window, cx))
+            .child(div().flex_1().min_h_0().w_full().child(scaffold))
+            .children(snackbar_el)
+    }
+}
+
+/// Semantic Material 3 `(container, on_container)` roles for a [`ModVerdict`].
+pub fn verdict_roles(verdict: ModVerdict) -> (ColorRole, ColorRole) {
+    match verdict {
+        ModVerdict::Easy => (ColorRole::PRIMARY_CONTAINER, ColorRole::ON_PRIMARY_CONTAINER),
+        ModVerdict::Partial => (
+            ColorRole::SECONDARY_CONTAINER,
+            ColorRole::ON_SECONDARY_CONTAINER,
+        ),
+        ModVerdict::NeedsAPerson => (
+            ColorRole::TERTIARY_CONTAINER,
+            ColorRole::ON_TERTIARY_CONTAINER,
+        ),
+        ModVerdict::CantPort | ModVerdict::Unsupported => {
+            (ColorRole::ERROR_CONTAINER, ColorRole::ON_ERROR_CONTAINER)
+        }
+        ModVerdict::Pending => (
+            ColorRole::SURFACE_CONTAINER_HIGH,
+            ColorRole::ON_SURFACE_VARIANT,
+        ),
+    }
+}
+
+/// Semantic Material 3 `(container, on_container)` roles for a [`LicenseVerdict`].
+pub fn license_roles(verdict: LicenseVerdict) -> (ColorRole, ColorRole) {
+    match verdict {
+        LicenseVerdict::Ok => (ColorRole::PRIMARY_CONTAINER, ColorRole::ON_PRIMARY_CONTAINER),
+        LicenseVerdict::Careful => (
+            ColorRole::TERTIARY_CONTAINER,
+            ColorRole::ON_TERTIARY_CONTAINER,
+        ),
+        LicenseVerdict::Stop => (ColorRole::ERROR_CONTAINER, ColorRole::ON_ERROR_CONTAINER),
+    }
+}
+
+/// Semantic Material 3 `(container, on_container)` roles for a [`MappingStatus`].
+pub fn status_roles(status: MappingStatus) -> (ColorRole, ColorRole) {
+    match status {
+        MappingStatus::Direct => (ColorRole::PRIMARY_CONTAINER, ColorRole::ON_PRIMARY_CONTAINER),
+        MappingStatus::Partial => (
+            ColorRole::SECONDARY_CONTAINER,
+            ColorRole::ON_SECONDARY_CONTAINER,
+        ),
+        MappingStatus::Missing => (ColorRole::ERROR_CONTAINER, ColorRole::ON_ERROR_CONTAINER),
+    }
+}
