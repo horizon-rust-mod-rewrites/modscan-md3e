@@ -629,12 +629,34 @@ impl ModSide {
         }
     }
 
-    /// Parse a side from JAR `environment` (`"client"`, `"server"`, `"both"`, `"*"`, etc.).
+    /// Parse a side from JAR `environment`, Modrinth environment strings, or audit CSV classifications.
     pub fn from_env(env: &str) -> Self {
-        match env.trim().to_ascii_lowercase().as_str() {
-            "client" | "client_only" | "client-only" => ModSide::Client,
-            "server" | "server_only" | "server-only" | "dedicated_server" => ModSide::Server,
-            "both" | "client_and_server" | "required" => ModSide::Both,
+        let lower = env.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "client"
+            | "client_only"
+            | "client-only"
+            | "client only"
+            | "client-side only"
+            | "client_only_server_optional"
+            | "client required; server optional" => ModSide::Client,
+            "server"
+            | "server_only"
+            | "server-only"
+            | "server only"
+            | "server-side only"
+            | "dedicated_server"
+            | "server_only_client_optional"
+            | "server required; client optional"
+            | "server only; also works in singleplayer" => ModSide::Server,
+            "both" | "both required" | "client_and_server" | "required" => ModSide::Both,
+            _ if lower.starts_with("client only") || lower.starts_with("client required") => {
+                ModSide::Client
+            }
+            _ if lower.starts_with("server only") || lower.starts_with("server required") => {
+                ModSide::Server
+            }
+            _ if lower.starts_with("both required") => ModSide::Both,
             _ => ModSide::Either,
         }
     }
