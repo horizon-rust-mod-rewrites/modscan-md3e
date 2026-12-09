@@ -1,4 +1,4 @@
-//! Root Material 3 Expressive GPUI application shell (`TopAppBar` + `PaneScaffold::list_detail` + `Snackbar`).
+//! Root Material 3 Expressive GPUI application shell (`TopAppBar` + 3-column Filters | Mod List | Mod Detail + `Snackbar`).
 
 mod add_mod_dialog;
 mod detail;
@@ -8,7 +8,8 @@ mod overview;
 use add_mod_dialog::AddModDialogState;
 
 use gpui::{
-    App, Context, Entity, IntoElement, Render, SharedString, Styled, Window, div, prelude::*,
+    App, Context, Entity, FontWeight, IntoElement, PathPromptOptions, Render, SharedString,
+    Styled, Window, div, prelude::*, px,
 };
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit_material::color::ColorRole;
@@ -16,13 +17,17 @@ use gpui_kit_material::color::themes::{Contrast, ThemeId, ThemeMode};
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::{prelude::*, theme};
 use modscan_md3e::export::export_summary_csv;
+use modscan_md3e::manifest::load_manifest_from_path;
 use modscan_md3e::model::{
     AggregateStats, ExistingRewrite, LicenseVerdict, MappingStatus, ModManifestEntry,
     ModScanRecord, ModSide, ModVerdict, ScanCache, TargetKind, load_existing_rewrites,
 };
-use modscan_md3e::storage::{AppPaths, load_scan_cache};
+use modscan_md3e::storage::{
+    AppPaths, load_scan_cache, merge_manifests, save_scan_cache_atomic, save_user_manifest_atomic,
+};
 use modscan_md3e::updater::{UpdateProgress, run_update_pipeline};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -132,6 +137,7 @@ pub struct ModScanApp {
     pub manifest: Vec<ModManifestEntry>,
     pub active_target: TargetKind,
     pub dark_mode: bool,
+    pub show_filters: bool,
 
     pub horizon_cache: ScanCache,
     pub sunrise_cache: ScanCache,
@@ -167,10 +173,18 @@ pub struct ModScanApp {
 /// Keeps a loaded scan cache aligned with the current user manifest so removed
 /// or legacy example mods never linger, and newly added manifest entries appear immediately.
 fn reconcile_cache(cache: &mut ScanCache, manifest: &[ModManifestEntry], target: TargetKind) {
-    let manifest_slugs: HashSet<&str> = manifest.iter().map(|m| m.slug.as_str()).collect();
+    let manifest_map: HashMap<&str, &ModManifestEntry> =
+        manifest.iter().map(|m| (m.slug.as_str(), m)).collect();
     cache
         .mods
-        .retain(|m| manifest_slugs.contains(m.manifest.slug.as_str()));
+        .retain(|m| manifest_map.contains_key(m.manifest.slug.as_str()));
+
+    // Refresh manifest metadata (e.g., side_hint, URLs) on existing cached records
+    for rec in &mut cache.mods {
+        if let Some(entry) = manifest_map.get(rec.manifest.slug.as_str()) {
+            rec.manifest = (*entry).clone();
+        }
+    }
 
     let existing: HashSet<String> = cache
         .mods
@@ -210,7 +224,7 @@ impl ModScanApp {
         let navigator = cx.new(|_| PaneNavigator::<String>::list_detail());
         let mod_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search mod name, slug, loader, side, or Fabric/MC class...")
+                .placeholder("Search mod name, slug, loader, side, or class...")
         });
         let symbol_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter mapped symbols in this mod...")
@@ -240,6 +254,7 @@ impl ModScanApp {
             manifest,
             active_target: TargetKind::Horizon,
             dark_mode: true,
+            show_filters: true,
             horizon_cache,
             sunrise_cache,
             existing_rewrites,
@@ -463,6 +478,87 @@ impl ModScanApp {
         cx.notify();
     }
 
+    /// Open a native file picker to upload/import a `.csv` or `.json` manifest file.
+    pub fn browse_and_import_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a CSV or JSON mod list / audit file to import".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = cx.update(|_, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Err(err) = app.import_manifest_file(&path, cx) {
+                            app.snackbar = Some(SnackbarNotice {
+                                message: format!("Import failed: {err:#}"),
+                                retry_update: false,
+                            });
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Import entries from a CSV or JSON manifest file, persist them, and start scanning.
+    pub fn import_manifest_file(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<usize> {
+        let imported = load_manifest_from_path(path)?;
+        if imported.is_empty() {
+            anyhow::bail!("No mod entries found in {}", path.display());
+        }
+        let imported_count = imported.len();
+        let first_slug = imported.first().map(|m| m.slug.clone());
+
+        self.manifest = merge_manifests(self.manifest.clone(), imported);
+        save_user_manifest_atomic(&self.paths.user_manifest_path(), &self.manifest)?;
+
+        reconcile_cache(&mut self.horizon_cache, &self.manifest, TargetKind::Horizon);
+        reconcile_cache(&mut self.sunrise_cache, &self.manifest, TargetKind::Sunrise);
+
+        let _ = save_scan_cache_atomic(
+            &self.paths.scan_cache_path(TargetKind::Horizon),
+            &self.horizon_cache,
+        );
+        let _ = save_scan_cache_atomic(
+            &self.paths.scan_cache_path(TargetKind::Sunrise),
+            &self.sunrise_cache,
+        );
+
+        if self.selected_slug.is_none() {
+            self.selected_slug = first_slug;
+        }
+        self.recompute_diffs();
+        self.recompute_filtered(cx);
+
+        let file_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("manifest");
+        self.snackbar = Some(SnackbarNotice {
+            message: format!(
+                "Imported {imported_count} mods from {file_label} — starting Hopper scan..."
+            ),
+            retry_update: false,
+        });
+
+        if self.updating.is_none() {
+            self.start_update_hopper(cx);
+        } else {
+            cx.notify();
+        }
+        Ok(imported_count)
+    }
+
     pub fn start_update_hopper(&mut self, cx: &mut Context<Self>) {
         if self.updating.is_some() {
             return;
@@ -652,6 +748,21 @@ impl ModScanApp {
             .and_then(|s| self.diff_slugs.get(s).copied())
             .unwrap_or(false);
 
+        let filters_toggle_btn = IconButton::new(
+            "toggle-filters-btn",
+            sym_icon("filter_list"),
+            "Toggle Overview & Filters sidebar",
+        )
+        .variant(if self.show_filters {
+            IconButtonVariant::Tonal
+        } else {
+            IconButtonVariant::Standard
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_filters = !this.show_filters;
+            cx.notify();
+        }));
+
         let target_switch = ConnectedButtonGroup::new("target-segmented", "Target engine")
             .segmented()
             .options([("horizon", "Horizon"), ("sunrise", "Sunrise")])
@@ -679,6 +790,16 @@ impl ModScanApp {
                 "Update Hopper"
             });
 
+        let import_btn = IconButton::new(
+            "import-manifest-btn",
+            sym_icon("upload_file"),
+            "Import CSV/JSON manifest",
+        )
+        .variant(IconButtonVariant::Standard)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.browse_and_import_manifest(window, cx);
+        }));
+
         let export_btn = IconButton::new("export-csv-btn", sym_icon("download"), "Export CSV")
             .variant(IconButtonVariant::Standard)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -704,10 +825,11 @@ impl ModScanApp {
             .flex()
             .items_center()
             .gap(rem(10.0))
+            .child(filters_toggle_btn)
             .child(
                 div()
                     .text_size(rem(18.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(ColorRole::ON_SURFACE))
                     .child("ModScan"),
             )
@@ -729,7 +851,7 @@ impl ModScanApp {
                         .rounded_full()
                         .bg(color(ColorRole::TERTIARY_CONTAINER))
                         .text_size(rem(11.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
                         .child("Selected mod differs across targets"),
                 )
@@ -741,6 +863,7 @@ impl ModScanApp {
             .action(target_switch)
             .action(add_mod_btn)
             .action(update_btn)
+            .action(import_btn)
             .action(export_btn)
             .action(theme_btn)
     }
@@ -792,23 +915,81 @@ impl ModScanApp {
 
 impl Render for ModScanApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let total_mods = self.active_cache().mods.len();
+        let shown_mods = self.filtered_indices.len();
+
+        // Column 1: Dedicated Overview & Filters sidebar (collapsible)
+        let filters_sidebar = if self.show_filters {
+            Some(
+                div()
+                    .id("filters-sidebar-scroll")
+                    .w(px(300.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_y_scroll()
+                    .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
+                    .border_r_1()
+                    .border_color(color(ColorRole::OUTLINE_VARIANT))
+                    .child(self.render_overview_and_filters(cx)),
+            )
+        } else {
+            None
+        };
+
+        // Column 2: Dedicated full-height Mod List column
+        let mod_list_header = div()
+            .px(rem(12.0))
+            .py(rem(8.0))
+            .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(rem(8.0))
+            .child(
+                div()
+                    .text_size(rem(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(ColorRole::ON_SURFACE))
+                    .child(format!("Mods ({shown_mods} of {total_mods})")),
+            )
+            .child(
+                div()
+                    .text_size(rem(11.0))
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child(format!(
+                        "Sorted by {} {}",
+                        self.sort_by.label(),
+                        if self.sort_desc { "↓" } else { "↑" }
+                    )),
+            );
+
         let list_pane = div()
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
             .bg(color(ColorRole::SURFACE))
-            .child(self.render_overview_and_filters(cx))
-            .child(MaterialDivider::new("list-filter-divider"))
+            .child(mod_list_header)
+            .child(MaterialDivider::new("mod-list-header-divider"))
             .child(self.render_virtualized_mod_list(cx));
 
+        // Column 3: Full-height Mod Detail pane
         let detail_pane = self.render_detail_pane(window, cx);
 
         let scaffold = PaneScaffold::list_detail("modscan-list-detail", &self.navigator)
-            .preferred_width(PaneRole::Secondary, 500.0)
+            .preferred_width(PaneRole::Secondary, 400.0)
             .drag_handle("Resize mod list and detail panes")
             .pane(PaneRole::Secondary, "Mod compatibility list", list_pane)
             .pane(PaneRole::Primary, "Mod API detail", detail_pane);
+
+        let main_workspace = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .overflow_hidden()
+            .children(filters_sidebar)
+            .child(div().flex_1().min_w_0().h_full().child(scaffold));
 
         let dismiss_view = cx.entity();
         let snackbar_el = self.snackbar.as_ref().map(|notice| {
@@ -842,7 +1023,7 @@ impl Render for ModScanApp {
             .text_color(color(ColorRole::ON_SURFACE))
             .child(self.render_top_bar(cx))
             .child(self.render_update_progress_bar(window, cx))
-            .child(div().flex_1().min_h_0().w_full().child(scaffold))
+            .child(main_workspace)
             .child(self.render_add_mod_dialog(cx))
             .children(snackbar_el)
     }
