@@ -33,12 +33,28 @@ impl ModScanApp {
                             .child("Add mods from Modrinth, a direct URL, or local JAR files."),
                     )
                     .child(
-                        material_button("empty-list-add-mod", ButtonVariant::Filled)
-                            .icon(sym_icon("add"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_add_mod_dialog(cx);
-                            }))
-                            .child("Add Mod"),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(rem(8.0))
+                            .child(
+                                material_button("empty-list-add-mod", ButtonVariant::Filled)
+                                    .icon(sym_icon("add"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_add_mod_dialog(cx);
+                                    }))
+                                    .child("Add Mod"),
+                            )
+                            .child(
+                                material_button("empty-list-import-csv", ButtonVariant::Tonal)
+                                    .icon(sym_icon("upload_file"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_and_import_manifest(window, cx);
+                                    }))
+                                    .child("Import CSV/JSON"),
+                            ),
                     )
             } else {
                 div().child(
