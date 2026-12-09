@@ -1,4 +1,4 @@
-//! Material 3 Expressive modal dialog for adding custom mods via Modrinth, Direct URL, or multiple Local JARs.
+//! Material 3 Expressive modal dialog for adding custom mods via Modrinth, Direct URL, Local JARs, or CSV/JSON manifest file.
 
 use super::{ModScanApp, SnackbarNotice, sym_icon};
 use gpui::{
@@ -22,6 +22,7 @@ pub enum AddModMode {
     Modrinth,
     DirectUrl,
     LocalJar,
+    ImportFile,
 }
 
 impl AddModMode {
@@ -30,6 +31,7 @@ impl AddModMode {
             AddModMode::Modrinth => "modrinth",
             AddModMode::DirectUrl => "direct_url",
             AddModMode::LocalJar => "local_jar",
+            AddModMode::ImportFile => "import_file",
         }
     }
 
@@ -37,6 +39,7 @@ impl AddModMode {
         match id {
             "direct_url" => AddModMode::DirectUrl,
             "local_jar" => AddModMode::LocalJar,
+            "import_file" => AddModMode::ImportFile,
             _ => AddModMode::Modrinth,
         }
     }
@@ -87,6 +90,7 @@ pub struct AddModDialogState {
     pub modrinth_input: Entity<InputState>,
     pub url_input: Entity<InputState>,
     pub jar_path_input: Entity<InputState>,
+    pub manifest_path_input: Entity<InputState>,
     pub title_input: Entity<InputState>,
     pub selected_jars: Vec<PathBuf>,
 }
@@ -104,6 +108,10 @@ impl AddModDialogState {
             InputState::new(window, cx)
                 .placeholder("Path(s) separated by ';' (or click Browse to pick multiple JARs)")
         });
+        let manifest_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Path to a .csv or .json audit manifest (e.g. modrinth-side-audit.csv)")
+        });
         let title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional (auto-detected from JAR metadata)")
         });
@@ -118,6 +126,7 @@ impl AddModDialogState {
             modrinth_input,
             url_input,
             jar_path_input,
+            manifest_path_input,
             title_input,
             selected_jars: Vec::new(),
         }
@@ -174,6 +183,33 @@ impl ModScanApp {
         .detach();
     }
 
+    pub fn browse_manifest_in_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a .csv or .json mod manifest file".into()),
+        });
+        let manifest_input = self.add_dialog.manifest_path_input.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let text = path.to_string_lossy().to_string();
+                let _ = cx.update(|window, cx| {
+                    manifest_input.update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                    });
+                    let _ = this.update(cx, |app, cx| {
+                        app.add_dialog.error = None;
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn clear_selected_jars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.add_dialog.selected_jars.clear();
         self.add_dialog
@@ -184,6 +220,37 @@ impl ModScanApp {
 
     pub fn submit_add_mod(&mut self, cx: &mut Context<Self>) {
         if self.add_dialog.busy {
+            return;
+        }
+
+        if self.add_dialog.mode == AddModMode::ImportFile {
+            let raw = self
+                .add_dialog
+                .manifest_path_input
+                .read(cx)
+                .value()
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+            if raw.is_empty() {
+                self.add_dialog.error =
+                    Some("Choose or enter a .csv or .json manifest file path.".into());
+                cx.notify();
+                return;
+            }
+            match self.import_manifest_file(std::path::Path::new(&raw), cx) {
+                Ok(_) => {
+                    self.add_dialog.open = false;
+                    self.add_dialog.error = None;
+                    self.add_dialog.status_text = None;
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.add_dialog.error = Some(format!("{err:#}"));
+                    cx.notify();
+                }
+            }
             return;
         }
 
@@ -255,6 +322,7 @@ impl ModScanApp {
                     }
                 }
             }
+            AddModMode::ImportFile => unreachable!(),
         };
 
         let status_label = match &source {
@@ -409,6 +477,7 @@ impl ModScanApp {
                 ("modrinth", "Modrinth"),
                 ("direct_url", "Direct URL"),
                 ("local_jar", "Local JARs"),
+                ("import_file", "CSV / JSON"),
             ])
             .selected(mode.id())
             .on_change(cx.listener(|this, val: &SharedString, _, cx| {
@@ -566,6 +635,43 @@ impl ModScanApp {
                         )
                     })
             }
+            AddModMode::ImportFile => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(rem(12.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(rem(8.0))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                TextField::new(
+                                    "add-manifest-file-input",
+                                    &dialog_state.manifest_path_input,
+                                )
+                                .variant(TextFieldVariant::Outlined)
+                                .label("CSV or JSON manifest file")
+                                .supporting_text(
+                                    "Supports Modrinth audit CSVs (e.g. modrinth-side-audit.csv) and JSON manifests; starts downloading & scanning automatically.",
+                                )
+                                .disabled(busy),
+                            ),
+                        )
+                        .child(
+                            div().pt(rem(6.0)).child(
+                                material_button("browse-manifest-btn", ButtonVariant::Tonal)
+                                    .icon(sym_icon("upload_file"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_manifest_in_dialog(window, cx);
+                                    }))
+                                    .child("Browse"),
+                            ),
+                        ),
+                ),
         };
 
         let progress_block = dialog_state.status_text.as_ref().map(|status| {
@@ -598,6 +704,14 @@ impl ModScanApp {
             .children(progress_block)
             .children(error_block);
 
+        let submit_label = if busy {
+            "Scanning..."
+        } else if mode == AddModMode::ImportFile {
+            "Import & Scan"
+        } else {
+            "Add & Scan"
+        };
+
         let dismiss_view = cx.entity();
         MaterialDialog::new("add-mod-dialog")
             .modal(dialog_state.open)
@@ -605,7 +719,7 @@ impl ModScanApp {
             .icon(sym_icon("add_circle"))
             .headline("Add mods to scan")
             .supporting_text(
-                "Import Fabric or NeoForge mods from Modrinth, a direct URL, or one or more local JAR files to evaluate both Horizon and Sunrise.",
+                "Import Fabric or NeoForge mods from Modrinth, a direct URL, local JARs, or a CSV/JSON audit manifest to evaluate both Horizon and Sunrise.",
             )
             .content(body)
             .action(
@@ -618,12 +732,16 @@ impl ModScanApp {
             )
             .action(
                 material_button("add-mod-submit", ButtonVariant::Filled)
-                    .icon(sym_icon("add"))
+                    .icon(sym_icon(if mode == AddModMode::ImportFile {
+                        "upload_file"
+                    } else {
+                        "add"
+                    }))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.submit_add_mod(cx);
                     }))
-                    .child(if busy { "Scanning..." } else { "Add & Scan" }),
+                    .child(submit_label),
             )
             .on_dismiss(move |_, cx| {
                 dismiss_view.update(cx, |this, cx| {
