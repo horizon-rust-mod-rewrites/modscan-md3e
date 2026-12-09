@@ -387,6 +387,15 @@ pub fn remove_user_mod(paths: &AppPaths, slug: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Remove all user-added mods from `user-manifest.json` and return how many were removed.
+pub fn clear_user_mods(paths: &AppPaths) -> Result<usize> {
+    let path = paths.user_manifest_path();
+    let entries = load_user_manifest(&path).unwrap_or_default();
+    let count = entries.len();
+    save_user_manifest_atomic(&path, &[])?;
+    Ok(count)
+}
+
 fn build_http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
