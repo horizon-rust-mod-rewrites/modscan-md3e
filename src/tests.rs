@@ -1,0 +1,353 @@
+//! Unit tests for dual-target Horizon/Sunrise evaluation, judge() thresholds, and JSON cache fidelity.
+
+use crate::manifest::load_bundled_manifest;
+use crate::model::{
+    LicenseInfo, MappedApi, MappingStatus, ModManifestEntry, ModScanRecord, ModVerdict, ScanCache,
+    Sha1Integrity, TargetKind, UnknownClass, for_target_text, judge_scan,
+};
+use crate::scanner::{evaluate_scan_for_target, scan_jar_both_targets};
+use crate::storage::{load_scan_cache, save_scan_cache_atomic, sha1_hex};
+use crate::updater::count_changed_mods;
+use chrono::Utc;
+use hopper_core::library::{Entry, From as LibFrom, Info, Library, Status, Sunrise, To};
+use hopper_core::meta::Loader;
+use std::io::Write;
+
+fn sample_manifest() -> ModManifestEntry {
+    ModManifestEntry {
+        project_id: "P7dR8mSH".into(),
+        version_id: "ver123".into(),
+        slug: "sample-mod".into(),
+        title: "Sample Mod".into(),
+        loader: "fabric".into(),
+        version_number: "1.0.0".into(),
+        sha1: "0123456789abcdef0123456789abcdef01234567".into(),
+        license: "MIT".into(),
+        modrinth_url: "https://modrinth.com/mod/sample-mod".into(),
+        release_url: "https://modrinth.com/mod/sample-mod/version/ver123".into(),
+        source_url: "https://github.com/example/sample-mod".into(),
+        api_version_url: "https://api.modrinth.com/v2/version/ver123".into(),
+        download_url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/ver123/sample.jar".into(),
+    }
+}
+
+fn sample_library() -> Library {
+    Library {
+        entries: vec![
+            Entry {
+                id: "missing/system-toast-add".into(),
+                from: LibFrom {
+                    loader: "fabric".into(),
+                    class: "net.minecraft.client.gui.components.toasts.ToastManager".into(),
+                    member: Some("addToast".into()),
+                    aliases: vec![],
+                },
+                to: To {
+                    hook: None,
+                    host: None,
+                    api: None,
+                    rust: None,
+                    missing: Some("unrequested".into()),
+                },
+                info: Info {
+                    status: Status::Missing,
+                    notes: "Horizon has no toast API yet.".into(),
+                    since_api: "0.1".into(),
+                    seen_in: vec![],
+                },
+                sunrise: Some(Sunrise {
+                    hook: None,
+                    host: Some("host.add_toast".into()),
+                    api: None,
+                    notes: "Sunrise exposes host.add_toast for client notifications.".into(),
+                    status: Some(Status::Partial),
+                }),
+            },
+            Entry {
+                id: "events/client-tick".into(),
+                from: LibFrom {
+                    loader: "fabric".into(),
+                    class: "net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents"
+                        .into(),
+                    member: Some("END_CLIENT_TICK".into()),
+                    aliases: vec![],
+                },
+                to: To {
+                    hook: Some("client_tick_post".into()),
+                    host: None,
+                    api: None,
+                    rust: None,
+                    missing: None,
+                },
+                info: Info {
+                    status: Status::Direct,
+                    notes: "Implement on #[mod_api::horizon_mod] in Horizon.".into(),
+                    since_api: "0.1".into(),
+                    seen_in: vec![],
+                },
+                sunrise: None,
+            },
+        ],
+    }
+}
+
+#[test]
+fn judge_verdict_thresholds_match_hopper_rules() {
+    // Obfuscated always -> CantPort
+    let (v, s) = judge_scan(true, 10, 0, 0, 0, 0, 0, TargetKind::Horizon);
+    assert_eq!(v, ModVerdict::CantPort);
+    assert!(s.contains("obfuscated"));
+
+    // Total == 0 -> NeedsAPerson
+    let (v, _) = judge_scan(false, 0, 0, 0, 0, 0, 0, TargetKind::Horizon);
+    assert_eq!(v, ModVerdict::NeedsAPerson);
+
+    // Missing > 0 -> NeedsAPerson even if 95% direct
+    let (v, s) = judge_scan(false, 19, 0, 1, 0, 0, 0, TargetKind::Sunrise);
+    assert_eq!(v, ModVerdict::NeedsAPerson);
+    assert!(s.contains("Sunrise API yet"));
+
+    // Exact 90% boundary (9 known / 10 total, 0 missing) -> Easy
+    let (v, _) = judge_scan(false, 7, 2, 0, 1, 0, 5, TargetKind::Horizon);
+    assert_eq!(v, ModVerdict::Easy);
+
+    // 89% (89 known / 100 total, 0 missing) -> Partial
+    let (v, _) = judge_scan(false, 89, 0, 0, 11, 0, 0, TargetKind::Horizon);
+    assert_eq!(v, ModVerdict::Partial);
+
+    // Exact 60% boundary (6 known / 10 total, 0 missing) -> Partial
+    let (v, _) = judge_scan(false, 4, 2, 0, 2, 2, 0, TargetKind::Horizon);
+    assert_eq!(v, ModVerdict::Partial);
+
+    // 59% (59 known / 100 total) -> NeedsAPerson
+    let (v, _) = judge_scan(false, 59, 0, 0, 41, 0, 0, TargetKind::Horizon);
+    assert_eq!(v, ModVerdict::NeedsAPerson);
+
+    // Compat mixins are mentioned in summary but do not reduce coverage
+    let (v, s) = judge_scan(false, 10, 0, 0, 0, 0, 4, TargetKind::Horizon);
+    assert_eq!(v, ModVerdict::Easy);
+    assert!(s.contains("4 mixins patch other mods"));
+}
+
+#[test]
+fn horizon_vs_sunrise_evaluation_and_diff_detection() {
+    let library = sample_library();
+    let scan = hopper_core::Scan {
+        loader: Loader::Fabric,
+        mod_id: "sample".into(),
+        name: "Sample Mod".into(),
+        version: "1.0.0".into(),
+        environment: "client".into(),
+        classes: 12,
+        mixins: 2,
+        bundled: vec!["nested.jar".into()],
+        obfuscated: false,
+        mapped: vec![
+            hopper_core::Mapped {
+                entry: "missing/system-toast-add".into(),
+                fabric: "net.minecraft.client.gui.components.toasts.ToastManager#addToast".into(),
+                horizon: "no Horizon API yet".into(),
+                status: Status::Missing,
+                notes: "Horizon has no toast API yet.".into(),
+                via: "call",
+            },
+            hopper_core::Mapped {
+                entry: "events/client-tick".into(),
+                fabric: "net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents#END_CLIENT_TICK".into(),
+                horizon: "hook client_tick_post".into(),
+                status: Status::Direct,
+                notes: "Implement on #[mod_api::horizon_mod] in Horizon.".into(),
+                via: "call",
+            },
+        ],
+        unknown: vec![],
+        unknown_mixins: vec![],
+        compat_mixins: vec!["com.terraformersmc.modmenu.ModMenu#init".into()],
+    };
+
+    let sha1 = Sha1Integrity {
+        input_sha1: "abc".into(),
+        modrinth_sha1: Some("abc".into()),
+        scanned_sha1: Some("abc".into()),
+    };
+
+    let horizon = evaluate_scan_for_target(
+        sample_manifest(),
+        &scan,
+        &library,
+        sha1.clone(),
+        TargetKind::Horizon,
+    );
+    let sunrise =
+        evaluate_scan_for_target(sample_manifest(), &scan, &library, sha1, TargetKind::Sunrise);
+
+    // Horizon has 1 missing -> NeedsAPerson; Sunrise overrides toast to Partial -> Easy (2/2 = 100%)
+    assert_eq!(horizon.verdict, ModVerdict::NeedsAPerson);
+    assert_eq!(horizon.missing_count(), 1);
+    assert_eq!(sunrise.verdict, ModVerdict::Easy);
+    assert_eq!(sunrise.missing_count(), 0);
+    assert_eq!(sunrise.partial_count(), 1);
+    assert_eq!(sunrise.direct_count(), 1);
+
+    // Verify Sunrise override & text substitution
+    let sunrise_toast = sunrise
+        .mapped
+        .iter()
+        .find(|m| m.entry_id == "missing/system-toast-add")
+        .unwrap();
+    assert_eq!(sunrise_toast.shown, "host.add_toast");
+    assert_eq!(sunrise_toast.status, MappingStatus::Partial);
+
+    let sunrise_tick = sunrise
+        .mapped
+        .iter()
+        .find(|m| m.entry_id == "events/client-tick")
+        .unwrap();
+    assert!(sunrise_tick.notes.contains("#[mod_api::sunrise_mod]"));
+    assert!(sunrise_tick.notes.contains("Sunrise"));
+    assert!(!sunrise_tick.notes.contains("Horizon"));
+
+    // Diff detection between Horizon and Sunrise
+    assert!(horizon.differs_from(&sunrise));
+    assert!(!horizon.differs_from(&horizon));
+
+    // Diff count across caches
+    let prev_cache = ScanCache {
+        schema_version: ScanCache::SCHEMA_VERSION,
+        target: TargetKind::Horizon,
+        hopper_commit: "old1234".into(),
+        hopper_commit_date: "2026-12-01".into(),
+        library_entry_count: 2,
+        updated_at: Utc::now(),
+        mods: vec![horizon.clone()],
+    };
+    let next_cache = ScanCache {
+        schema_version: ScanCache::SCHEMA_VERSION,
+        target: TargetKind::Horizon,
+        hopper_commit: "new5678".into(),
+        hopper_commit_date: "2026-12-09".into(),
+        library_entry_count: 3,
+        updated_at: Utc::now(),
+        mods: vec![sunrise.clone()],
+    };
+    assert_eq!(count_changed_mods(Some(&prev_cache), &next_cache), 1);
+    assert_eq!(count_changed_mods(Some(&prev_cache), &prev_cache), 0);
+}
+
+#[test]
+fn json_cache_round_trip_preserves_full_api_fidelity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_path = dir.path().join("scans-horizon.json");
+
+    let record = ModScanRecord {
+        manifest: sample_manifest(),
+        target: TargetKind::Horizon,
+        loader: "fabric".into(),
+        mod_id: "sample".into(),
+        name: "Sample Mod".into(),
+        version: "1.0.0".into(),
+        environment: "client".into(),
+        classes: 25,
+        mixins: 4,
+        bundled: vec!["cloth-config-15.jar".into()],
+        obfuscated: false,
+        verdict: ModVerdict::Partial,
+        summary: "1 direct, 1 partial and 0 missing mappings.".into(),
+        unsupported_reason: None,
+        license: LicenseInfo::from_spdx("LGPL-3.0-only"),
+        sha1: Sha1Integrity {
+            input_sha1: "aaa".into(),
+            modrinth_sha1: Some("aaa".into()),
+            scanned_sha1: Some("aaa".into()),
+        },
+        mapped: vec![
+            MappedApi {
+                entry_id: "events/tick".into(),
+                fabric_class: "net.fabricmc.fabric.api.client.event.ClientTickEvents".into(),
+                fabric_member: Some("END_CLIENT_TICK".into()),
+                via: "call".into(),
+                status: MappingStatus::Direct,
+                shown: "hook client_tick_post".into(),
+                notes: "Runs after each client tick.".into(),
+            },
+            MappedApi {
+                entry_id: "hud/overlay".into(),
+                fabric_class: "net.minecraft.client.gui.Gui".into(),
+                fabric_member: Some("render".into()),
+                via: "mixin".into(),
+                status: MappingStatus::Partial,
+                shown: "hook render_hud".into(),
+                notes: "Overlay layer ordering differs slightly.".into(),
+            },
+        ],
+        unknown: vec![
+            UnknownClass {
+                class: "net.minecraft.client.renderer.LevelRenderer".into(),
+                members: vec!["renderLevel".into(), "allChanged".into()],
+            },
+            UnknownClass {
+                class: "net.minecraft.world.phys.Vec3".into(),
+                members: vec![],
+            },
+        ],
+        unknown_mixins: vec!["net.minecraft.client.Minecraft#tick".into()],
+        compat_mixins: vec!["net.caffeinemc.mods.sodium.SodiumOptionsGUI#build".into()],
+    };
+
+    let cache = ScanCache {
+        schema_version: ScanCache::SCHEMA_VERSION,
+        target: TargetKind::Horizon,
+        hopper_commit: "abc1234".into(),
+        hopper_commit_date: "2026-12-09".into(),
+        library_entry_count: 512,
+        updated_at: Utc::now(),
+        mods: vec![record.clone()],
+    };
+
+    save_scan_cache_atomic(&cache_path, &cache).expect("save cache");
+    let loaded = load_scan_cache(&cache_path)
+        .expect("load cache")
+        .expect("cache exists");
+
+    assert_eq!(loaded.hopper_commit, "abc1234");
+    assert_eq!(loaded.mods.len(), 1);
+    let m = &loaded.mods[0];
+    assert_eq!(m.mapped, record.mapped);
+    assert_eq!(m.unknown, record.unknown);
+    assert_eq!(m.unknown_mixins, record.unknown_mixins);
+    assert_eq!(m.compat_mixins, record.compat_mixins);
+    assert_eq!(m.bundled, record.bundled);
+    assert_eq!(m.license, record.license);
+    assert_eq!(m.sha1, record.sha1);
+}
+
+#[test]
+fn bundled_manifest_has_128_releases_and_unsupported_jar_is_retained() {
+    let entries = load_bundled_manifest().expect("bundled CSV parses");
+    assert_eq!(entries.len(), 128);
+
+    // Build an empty non-Fabric/NeoForge ZIP archive to verify Unsupported retention
+    let mut buf = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        zip.start_file("META-INF/MANIFEST.MF", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"Manifest-Version: 1.0\n").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let lib = sample_library();
+    let sha1 = Sha1Integrity {
+        input_sha1: sha1_hex(&buf),
+        modrinth_sha1: None,
+        scanned_sha1: Some(sha1_hex(&buf)),
+    };
+    let (h, s) = scan_jar_both_targets(&sample_manifest(), &buf, &lib, sha1);
+    assert_eq!(h.verdict, ModVerdict::Unsupported);
+    assert_eq!(s.verdict, ModVerdict::Unsupported);
+    assert!(h.unsupported_reason.is_some());
+    assert_eq!(
+        for_target_text("Horizon #[mod_api::horizon_mod]", TargetKind::Sunrise),
+        "Sunrise #[mod_api::sunrise_mod]"
+    );
+}
