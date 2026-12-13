@@ -2,8 +2,8 @@
 
 use super::{ModScanApp, license_roles, sym_icon, verdict_roles};
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, StatefulInteractiveElement, Styled, div,
-    prelude::*, px, uniform_list,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, StatefulInteractiveElement,
+    Styled, div, prelude::*, px, uniform_list,
 };
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::prelude::*;
@@ -76,8 +76,22 @@ impl ModScanApp {
                 .into_any_element();
         }
 
-        uniform_list(
-            "modscan-virtual-list",
+        let scroll_handle = self.mod_list_scroll.0.borrow().base_handle.clone();
+        div()
+            .id("mod-list-autoscroll-host")
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.start_or_toggle_autoscroll(scroll_handle.clone(), event.position, cx);
+                }),
+            )
+            .child(
+                uniform_list(
+                    "modscan-virtual-list",
             count,
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 let mods = &this.active_cache().mods;
@@ -270,10 +284,11 @@ impl ModScanApp {
                     })
                     .collect::<Vec<_>>()
             }),
-        )
-        .flex_1()
-        .size_full()
-        .into_any_element()
+                )
+                .track_scroll(&self.mod_list_scroll)
+                .size_full(),
+            )
+            .into_any_element()
     }
 }
 

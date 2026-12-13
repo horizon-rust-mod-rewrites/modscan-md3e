@@ -765,3 +765,283 @@ pub fn find_existing_rewrites<'a>(
         })
         .collect()
 }
+
+/// Deadzone radius in pixels around the middle-click origin before auto-scroll engages.
+pub const AUTOSCROLL_DEADZONE_PX: f32 = 10.0;
+
+/// Compute the per-tick scroll delta (in pixels) for a cursor offset from the middle-click origin.
+///
+/// Returns `0.0` inside the deadzone (`|delta_px| <= AUTOSCROLL_DEADZONE_PX`) and applies a smooth
+/// linear + quadratic ramp clamped to `[-80.0, 80.0]` pixels per 16ms frame.
+pub fn compute_autoscroll_step(delta_px: f32) -> f32 {
+    let abs = delta_px.abs();
+    if abs <= AUTOSCROLL_DEADZONE_PX {
+        return 0.0;
+    }
+    let effective = abs - AUTOSCROLL_DEADZONE_PX;
+    let speed = (effective * 0.22 + effective * effective * 0.0018).min(80.0);
+    delta_px.signum() * speed
+}
+
+/// Classification status for a deduplicated symbol collected across all scanned mods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CatalogStatus {
+    Direct,
+    Partial,
+    Missing,
+    Unknown,
+}
+
+impl CatalogStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            CatalogStatus::Direct => "Direct",
+            CatalogStatus::Partial => "Partial",
+            CatalogStatus::Missing => "Missing",
+            CatalogStatus::Unknown => "Unknown",
+        }
+    }
+
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            CatalogStatus::Direct => 0,
+            CatalogStatus::Partial => 1,
+            CatalogStatus::Missing => 2,
+            CatalogStatus::Unknown => 3,
+        }
+    }
+}
+
+impl From<MappingStatus> for CatalogStatus {
+    fn from(status: MappingStatus) -> Self {
+        match status {
+            MappingStatus::Direct => CatalogStatus::Direct,
+            MappingStatus::Partial => CatalogStatus::Partial,
+            MappingStatus::Missing => CatalogStatus::Missing,
+        }
+    }
+}
+
+/// Whether a deduplicated symbol is a class/API call or a mixin target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SymbolKind {
+    Class,
+    Mixin,
+}
+
+impl SymbolKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SymbolKind::Class => "Class / API",
+            SymbolKind::Mixin => "Mixin",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            SymbolKind::Class => "class",
+            SymbolKind::Mixin => "mixin",
+        }
+    }
+}
+
+/// Unique key identifying a deduplicated symbol in the cross-mod catalog.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CatalogSymbolKey {
+    pub status: CatalogStatus,
+    pub kind: SymbolKind,
+    pub symbol: String,
+}
+
+/// A single deduplicated class/API or mixin collected across every mod in a target cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeduplicatedSymbol {
+    pub symbol: String,
+    pub status: CatalogStatus,
+    pub kind: SymbolKind,
+    /// Target mapping display text (for `Direct`, `Partial`, `Missing`; empty for `Unknown`).
+    pub shown: String,
+    /// Mapping notes (for `Direct`, `Partial`, `Missing`; empty for `Unknown`).
+    pub notes: String,
+    /// Deduplicated, sorted accessed member names for unknown classes.
+    pub members: Vec<String>,
+    /// Deduplicated, sorted `(slug, name)` pairs of mods referencing this symbol.
+    pub mods: Vec<(String, String)>,
+}
+
+impl DeduplicatedSymbol {
+    pub fn key(&self) -> CatalogSymbolKey {
+        CatalogSymbolKey {
+            status: self.status,
+            kind: self.kind,
+            symbol: self.symbol.clone(),
+        }
+    }
+}
+
+/// Aggregate unique-symbol counts across all mods for the active target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogSummary {
+    pub total: usize,
+    pub direct: usize,
+    pub partial: usize,
+    pub missing: usize,
+    pub unknown: usize,
+    pub classes: usize,
+    pub mixins: usize,
+    pub unknown_classes: usize,
+    pub unknown_mixins: usize,
+}
+
+impl CatalogSummary {
+    pub fn compute(symbols: &[DeduplicatedSymbol]) -> Self {
+        let mut summary = Self {
+            total: symbols.len(),
+            ..Default::default()
+        };
+        for sym in symbols {
+            match sym.status {
+                CatalogStatus::Direct => summary.direct += 1,
+                CatalogStatus::Partial => summary.partial += 1,
+                CatalogStatus::Missing => summary.missing += 1,
+                CatalogStatus::Unknown => {
+                    summary.unknown += 1;
+                    match sym.kind {
+                        SymbolKind::Class => summary.unknown_classes += 1,
+                        SymbolKind::Mixin => summary.unknown_mixins += 1,
+                    }
+                }
+            }
+            match sym.kind {
+                SymbolKind::Class => summary.classes += 1,
+                SymbolKind::Mixin => summary.mixins += 1,
+            }
+        }
+        summary
+    }
+}
+
+/// Collect every `Direct`, `Partial`, `Missing`, and `Unknown` class/API and mixin across all mods
+/// and deduplicate them by `(status, kind, symbol)`.
+///
+/// For each unique symbol:
+/// - Referencing mods are deduplicated by slug and sorted alphabetically by display name.
+/// - Unknown class `members` are merged, deduplicated, and sorted alphabetically.
+/// - Output is sorted by referencing mod count descending, then status rank, then symbol name.
+pub fn collect_deduplicated_symbols(mods: &[ModScanRecord]) -> Vec<DeduplicatedSymbol> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct Acc {
+        shown: String,
+        notes: String,
+        members: BTreeSet<String>,
+        mods: BTreeMap<String, String>,
+    }
+
+    let mut map: BTreeMap<CatalogSymbolKey, Acc> = BTreeMap::new();
+
+    for record in mods {
+        let slug = if !record.manifest.slug.is_empty() {
+            record.manifest.slug.clone()
+        } else {
+            record.mod_id.clone()
+        };
+        let mod_name = if !record.name.is_empty() {
+            record.name.clone()
+        } else {
+            slug.clone()
+        };
+
+        for api in &record.mapped {
+            let kind = if api.via.eq_ignore_ascii_case("mixin") {
+                SymbolKind::Mixin
+            } else {
+                SymbolKind::Class
+            };
+            let key = CatalogSymbolKey {
+                status: api.status.into(),
+                kind,
+                symbol: api.display_symbol(),
+            };
+            let acc = map.entry(key).or_insert_with(|| Acc {
+                shown: api.shown.clone(),
+                notes: api.notes.clone(),
+                members: BTreeSet::new(),
+                mods: BTreeMap::new(),
+            });
+            if acc.shown.is_empty() && !api.shown.is_empty() {
+                acc.shown = api.shown.clone();
+            }
+            if acc.notes.is_empty() && !api.notes.is_empty() {
+                acc.notes = api.notes.clone();
+            }
+            acc.mods.entry(slug.clone()).or_insert_with(|| mod_name.clone());
+        }
+
+        for unk in &record.unknown {
+            let key = CatalogSymbolKey {
+                status: CatalogStatus::Unknown,
+                kind: SymbolKind::Class,
+                symbol: unk.class.clone(),
+            };
+            let acc = map.entry(key).or_insert_with(|| Acc {
+                shown: String::new(),
+                notes: String::new(),
+                members: BTreeSet::new(),
+                mods: BTreeMap::new(),
+            });
+            for member in &unk.members {
+                if !member.is_empty() {
+                    acc.members.insert(member.clone());
+                }
+            }
+            acc.mods.entry(slug.clone()).or_insert_with(|| mod_name.clone());
+        }
+
+        for mixin_target in &record.unknown_mixins {
+            let key = CatalogSymbolKey {
+                status: CatalogStatus::Unknown,
+                kind: SymbolKind::Mixin,
+                symbol: mixin_target.clone(),
+            };
+            let acc = map.entry(key).or_insert_with(|| Acc {
+                shown: String::new(),
+                notes: String::new(),
+                members: BTreeSet::new(),
+                mods: BTreeMap::new(),
+            });
+            acc.mods.entry(slug.clone()).or_insert_with(|| mod_name.clone());
+        }
+    }
+
+    let mut result: Vec<DeduplicatedSymbol> = map
+        .into_iter()
+        .map(|(key, acc)| {
+            let mut mods_vec: Vec<(String, String)> = acc.mods.into_iter().collect();
+            mods_vec.sort_by(|a, b| {
+                a.1.to_ascii_lowercase()
+                    .cmp(&b.1.to_ascii_lowercase())
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            DeduplicatedSymbol {
+                symbol: key.symbol,
+                status: key.status,
+                kind: key.kind,
+                shown: acc.shown,
+                notes: acc.notes,
+                members: acc.members.into_iter().collect(),
+                mods: mods_vec,
+            }
+        })
+        .collect();
+
+    result.sort_by(|a, b| {
+        b.mods
+            .len()
+            .cmp(&a.mods.len())
+            .then_with(|| a.status.sort_rank().cmp(&b.status.sort_rank()))
+            .then_with(|| a.symbol.to_ascii_lowercase().cmp(&b.symbol.to_ascii_lowercase()))
+    });
+
+    result
+}

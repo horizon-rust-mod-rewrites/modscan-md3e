@@ -4,8 +4,8 @@ use super::{
     ApiStatusFilter, ModScanApp, license_roles, status_roles, sym_icon, verdict_roles,
 };
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, StatefulInteractiveElement, Styled,
-    Window, div, prelude::*, px,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, StatefulInteractiveElement,
+    Styled, Window, div, prelude::*, px,
 };
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::prelude::*;
@@ -250,7 +250,45 @@ impl ModScanApp {
                                 record.total_counted()
                             )),
                     )
-                    .children(diff_pill),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rem(6.0))
+                            .children(diff_pill)
+                            .child({
+                                let showing_unknown =
+                                    self.api_status_filter == ApiStatusFilter::Unknown;
+                                material_button(
+                                    "quick-show-unknown-btn",
+                                    if showing_unknown {
+                                        ButtonVariant::Filled
+                                    } else {
+                                        ButtonVariant::Tonal
+                                    },
+                                )
+                                .button_size(ButtonSize::ExtraSmall)
+                                .icon(sym_icon(if showing_unknown {
+                                    "arrow_back"
+                                } else {
+                                    "help_outline"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.api_status_filter == ApiStatusFilter::Unknown {
+                                        this.api_status_filter = ApiStatusFilter::All;
+                                    } else {
+                                        this.api_status_filter = ApiStatusFilter::Unknown;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if showing_unknown {
+                                    "Back to Mapped APIs".to_string()
+                                } else {
+                                    format!("Unknown APIs & Mixins ({unknown_total})")
+                                })
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -325,6 +363,7 @@ impl ModScanApp {
                     ApiStatusFilter::Direct => api.status == MappingStatus::Direct,
                     ApiStatusFilter::Partial => api.status == MappingStatus::Partial,
                     ApiStatusFilter::Missing => api.status == MappingStatus::Missing,
+                    ApiStatusFilter::Unknown => false,
                 };
                 if !status_ok {
                     return false;
@@ -338,6 +377,24 @@ impl ModScanApp {
                     || api.shown.to_ascii_lowercase().contains(&sym_query)
                     || api.notes.to_ascii_lowercase().contains(&sym_query)
             })
+            .collect();
+
+        let filtered_unknown_classes: Vec<_> = record
+            .unknown
+            .iter()
+            .filter(|u| {
+                sym_query.is_empty()
+                    || u.class.to_ascii_lowercase().contains(&sym_query)
+                    || u.members
+                        .iter()
+                        .any(|m| m.to_ascii_lowercase().contains(&sym_query))
+            })
+            .collect();
+
+        let filtered_unknown_mixins: Vec<_> = record
+            .unknown_mixins
+            .iter()
+            .filter(|m| sym_query.is_empty() || m.to_ascii_lowercase().contains(&sym_query))
             .collect();
 
         let api_tabs = div()
@@ -376,7 +433,145 @@ impl ModScanApp {
                         this.api_status_filter = ApiStatusFilter::Missing;
                         cx.notify();
                     })),
+            )
+            .child(
+                FilterChip::new("api-unknown", format!("Unknown ({unknown_total})"))
+                    .selected(self.api_status_filter == ApiStatusFilter::Unknown)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.api_status_filter = ApiStatusFilter::Unknown;
+                        cx.notify();
+                    })),
             );
+
+        let showing_unknown = self.api_status_filter == ApiStatusFilter::Unknown;
+        let api_body = if showing_unknown {
+            if filtered_unknown_classes.is_empty() && filtered_unknown_mixins.is_empty() {
+                div()
+                    .p(rem(12.0))
+                    .rounded(rem(10.0))
+                    .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+                    .text_size(rem(12.5))
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child(if unknown_total == 0 {
+                        "No unknown classes or mixin targets for this mod."
+                    } else {
+                        "No unknown classes or mixin targets match this search."
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(12.0))
+                    .when(!filtered_unknown_classes.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rem(6.0))
+                                .child(
+                                    div()
+                                        .text_size(rem(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(ColorRole::ON_SURFACE))
+                                        .child(format!(
+                                            "Unknown Classes / APIs ({})",
+                                            filtered_unknown_classes.len()
+                                        )),
+                                )
+                                .children(filtered_unknown_classes.into_iter().map(|u| {
+                                    let members_text = if u.members.is_empty() {
+                                        "used as a type".to_string()
+                                    } else {
+                                        u.members.join(", ")
+                                    };
+                                    div()
+                                        .p(rem(8.0))
+                                        .rounded(rem(8.0))
+                                        .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(rem(2.0))
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(rem(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(color(ColorRole::ON_SURFACE))
+                                                .child(u.class.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(rem(11.5))
+                                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                                .child(members_text),
+                                        )
+                                })),
+                        )
+                    })
+                    .when(!filtered_unknown_mixins.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rem(6.0))
+                                .child(
+                                    div()
+                                        .text_size(rem(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(ColorRole::ON_SURFACE))
+                                        .child(format!(
+                                            "Unknown Mixin Targets ({})",
+                                            filtered_unknown_mixins.len()
+                                        )),
+                                )
+                                .children(filtered_unknown_mixins.into_iter().map(|m| {
+                                    div()
+                                        .px(rem(10.0))
+                                        .py(rem(6.0))
+                                        .rounded(rem(8.0))
+                                        .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT))
+                                        .flex()
+                                        .items_center()
+                                        .gap(rem(6.0))
+                                        .child(detail_pill(
+                                            "mixin",
+                                            ColorRole::TERTIARY_CONTAINER,
+                                            ColorRole::ON_TERTIARY_CONTAINER,
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(rem(12.0))
+                                                .text_color(color(ColorRole::ON_SURFACE))
+                                                .child(m.clone()),
+                                        )
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+        } else if filtered_mapped.is_empty() {
+            div()
+                .p(rem(12.0))
+                .rounded(rem(10.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+                .text_size(rem(12.5))
+                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                .child("No mapped API entries match this filter.")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(rem(6.0))
+                .children(filtered_mapped.into_iter().map(render_mapped_api_row))
+                .into_any_element()
+        };
 
         let mapped_section = div()
             .flex()
@@ -387,7 +582,11 @@ impl ModScanApp {
                     .text_size(rem(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(ColorRole::ON_SURFACE))
-                    .child("Mapped APIs"),
+                    .child(if showing_unknown {
+                        "Unknown APIs & Mixins"
+                    } else {
+                        "Mapped APIs"
+                    }),
             )
             .child(api_tabs)
             .child(
@@ -395,23 +594,7 @@ impl ModScanApp {
                     .id("detail-symbol-search")
                     .density(SearchFieldDensity::Compact),
             )
-            .child(if filtered_mapped.is_empty() {
-                div()
-                    .p(rem(12.0))
-                    .rounded(rem(10.0))
-                    .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
-                    .text_size(rem(12.5))
-                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                    .child("No mapped API entries match this filter.")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rem(6.0))
-                    .children(filtered_mapped.into_iter().map(render_mapped_api_row))
-                    .into_any_element()
-            });
+            .child(api_body);
 
         // 4. Collapsible Detail Sections (Unknown classes, Unknown mixins, Compat mixins, Bundled JARs)
         let unknown_classes_body = div()
@@ -551,10 +734,19 @@ impl ModScanApp {
         // 5. Integrity, License & External Links Footer
         let footer = render_integrity_license_footer(&record, l_bg, l_fg);
 
+        let detail_scroll = self.detail_scroll.clone();
         div()
             .id("mod-detail-scroll")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll)
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.start_or_toggle_autoscroll(detail_scroll.clone(), event.position, cx);
+                }),
+            )
             .bg(color(ColorRole::SURFACE))
             .p(rem(18.0))
             .flex()
