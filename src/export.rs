@@ -291,9 +291,15 @@ fn inspect_mod_jar(paths: &AppPaths, record: &ModScanRecord) -> JarBytecodeIndex
     let wanted_classes: BTreeSet<&str> = record.unknown.iter().map(|u| u.class.as_str()).collect();
     let wanted_mixins: BTreeSet<&str> = record.unknown_mixins.iter().map(String::as_str).collect();
 
-    // Per unknown class: `mod_class_name -> (is_mixin, has_class_only_ref, members_set)`
-    let mut class_acc: BTreeMap<String, BTreeMap<String, (bool, bool, BTreeSet<String>)>> =
-        BTreeMap::new();
+    #[derive(Default)]
+    struct ClassRefAcc {
+        is_mixin: bool,
+        class_ref_only: bool,
+        members: BTreeSet<String>,
+    }
+
+    // Per unknown class: `mod_class_name -> ClassRefAcc`
+    let mut class_acc: BTreeMap<String, BTreeMap<String, ClassRefAcc>> = BTreeMap::new();
     // Per unknown mixin target: `mixin_class_name -> MixinClassInfo`
     let mut mixin_acc: BTreeMap<String, BTreeMap<String, MixinClassInfo>> = BTreeMap::new();
     let mut neoforge_dists: BTreeSet<String> = BTreeSet::new();
@@ -330,16 +336,14 @@ fn inspect_mod_jar(paths: &AppPaths, record: &ModScanRecord) -> JarBytecodeIndex
                     continue;
                 }
                 let by_mod_class = class_acc.entry(r.class.clone()).or_default();
-                let slot = by_mod_class
-                    .entry(parsed.name.clone())
-                    .or_insert_with(|| (is_mixin, false, BTreeSet::new()));
-                slot.0 |= is_mixin;
+                let slot = by_mod_class.entry(parsed.name.clone()).or_default();
+                slot.is_mixin |= is_mixin;
                 match &r.member {
                     Some(mem) if !mem.is_empty() => {
-                        slot.2.insert(mem.clone());
+                        slot.members.insert(mem.clone());
                     }
                     _ => {
-                        slot.1 = true;
+                        slot.class_ref_only = true;
                     }
                 }
             }
@@ -402,11 +406,11 @@ fn inspect_mod_jar(paths: &AppPaths, record: &ModScanRecord) -> JarBytecodeIndex
         .map(|(unk_class, by_mod_class)| {
             let infos = by_mod_class
                 .into_iter()
-                .map(|(class_name, (is_mixin, class_ref_only, members))| ReferencingClassInfo {
+                .map(|(class_name, acc)| ReferencingClassInfo {
                     class_name,
-                    is_mixin,
-                    class_ref_only: class_ref_only && members.is_empty(),
-                    members_referenced: members.into_iter().collect(),
+                    is_mixin: acc.is_mixin,
+                    class_ref_only: acc.class_ref_only && acc.members.is_empty(),
+                    members_referenced: acc.members.into_iter().collect(),
                 })
                 .collect();
             (unk_class, infos)
@@ -505,7 +509,7 @@ pub fn build_unknowns_export(cache: &ScanCache, paths: &AppPaths) -> UnknownsExp
     let mut class_map: BTreeMap<String, ClassAcc> = BTreeMap::new();
     let mut mixin_map: BTreeMap<String, MixinAcc> = BTreeMap::new();
 
-    for (record, bytecode) in mods_with_unknowns.iter().zip(bytecode_by_mod.into_iter()) {
+    for (record, bytecode) in mods_with_unknowns.iter().zip(bytecode_by_mod) {
         let slug = effective_slug(record);
         let name = effective_name(record);
         let loader = record.loader.trim().to_ascii_lowercase();
