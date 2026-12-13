@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
@@ -121,6 +121,11 @@ pub struct UnknownsExportSummary {
     pub scanned_mods_with_unknowns: usize,
     pub jars_inspected: usize,
     pub jars_missing: usize,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub max_symbols: Option<usize>,
+    pub total_unknown_classes_available: usize,
+    pub total_unknown_mixins_available: usize,
+    pub total_unknown_symbols_available: usize,
     pub unknown_classes: usize,
     pub unknown_class_members: usize,
     pub unknown_mixins: usize,
@@ -467,16 +472,124 @@ fn collect_seen_in(record: &ModScanRecord, seen_in: &mut BTreeSet<String>) {
     }
 }
 
-/// Build the full deduplicated symbol-centric [`UnknownsExport`] across all scanned mods in `cache`,
+/// Build a deduplicated symbol-centric [`UnknownsExport`] across all scanned mods in `cache`,
 /// enriched with bytecode-level references from locally cached JARs via `hopper_core::classfile`.
-pub fn build_unknowns_export(cache: &ScanCache, paths: &AppPaths) -> UnknownsExport {
-    let mods_with_unknowns: Vec<&ModScanRecord> = cache
+///
+/// When `max_symbols` is `Some(limit)`, only the top `limit` unknown symbols overall (classes and
+/// mixins ranked together by referencing mod count descending) are included, and only JARs
+/// referencing those selected symbols are inspected.
+pub fn build_unknowns_export(
+    cache: &ScanCache,
+    paths: &AppPaths,
+    max_symbols: Option<usize>,
+) -> UnknownsExport {
+    let all_mods_with_unknowns: Vec<&ModScanRecord> = cache
         .mods
         .iter()
         .filter(|m| !m.unknown.is_empty() || !m.unknown_mixins.is_empty())
         .collect();
 
-    // Inspect cached JARs in parallel for every mod that has at least one unknown symbol.
+    // First pass (in-memory only): count deduplicated unknowns across all scanned mods so we can
+    // apply `max_symbols` before doing any JAR bytecode inspection.
+    struct ClassRank {
+        slugs: BTreeSet<String>,
+        members: BTreeSet<String>,
+    }
+    let mut class_ranks: BTreeMap<String, ClassRank> = BTreeMap::new();
+    let mut mixin_ranks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for record in &all_mods_with_unknowns {
+        let slug = effective_slug(record);
+        for unk in &record.unknown {
+            let entry = class_ranks
+                .entry(unk.class.clone())
+                .or_insert_with(|| ClassRank {
+                    slugs: BTreeSet::new(),
+                    members: BTreeSet::new(),
+                });
+            entry.slugs.insert(slug.clone());
+            for m in &unk.members {
+                if !m.is_empty() {
+                    entry.members.insert(m.clone());
+                }
+            }
+        }
+        for mixin_target in &record.unknown_mixins {
+            mixin_ranks
+                .entry(mixin_target.clone())
+                .or_default()
+                .insert(slug.clone());
+        }
+    }
+
+    let total_unknown_classes_available = class_ranks.len();
+    let total_unknown_mixins_available = mixin_ranks.len();
+    let total_unknown_symbols_available =
+        total_unknown_classes_available + total_unknown_mixins_available;
+
+    let selected_filter: Option<(HashSet<String>, HashSet<String>)> = match max_symbols {
+        Some(limit) if limit < total_unknown_symbols_available => {
+            struct RankedSymbol {
+                is_class: bool,
+                mod_count: usize,
+                member_count: usize,
+                name: String,
+            }
+            let mut ranked: Vec<RankedSymbol> =
+                Vec::with_capacity(total_unknown_symbols_available);
+            for (name, r) in class_ranks {
+                ranked.push(RankedSymbol {
+                    is_class: true,
+                    mod_count: r.slugs.len(),
+                    member_count: r.members.len(),
+                    name,
+                });
+            }
+            for (name, slugs) in mixin_ranks {
+                ranked.push(RankedSymbol {
+                    is_class: false,
+                    mod_count: slugs.len(),
+                    member_count: 0,
+                    name,
+                });
+            }
+            ranked.sort_by(|a, b| {
+                b.mod_count
+                    .cmp(&a.mod_count)
+                    .then_with(|| b.member_count.cmp(&a.member_count))
+                    .then_with(|| b.is_class.cmp(&a.is_class))
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+            ranked.truncate(limit);
+
+            let mut selected_classes = HashSet::new();
+            let mut selected_mixins = HashSet::new();
+            for item in ranked {
+                if item.is_class {
+                    selected_classes.insert(item.name);
+                } else {
+                    selected_mixins.insert(item.name);
+                }
+            }
+            Some((selected_classes, selected_mixins))
+        }
+        _ => None,
+    };
+
+    let mods_with_unknowns: Vec<&ModScanRecord> = match &selected_filter {
+        Some((selected_classes, selected_mixins)) => all_mods_with_unknowns
+            .into_iter()
+            .filter(|m| {
+                m.unknown.iter().any(|u| selected_classes.contains(&u.class))
+                    || m.unknown_mixins
+                        .iter()
+                        .any(|t| selected_mixins.contains(t))
+            })
+            .collect(),
+        None => all_mods_with_unknowns,
+    };
+
+    // Inspect cached JARs in parallel only for mods referencing the selected unknown symbols.
     let bytecode_by_mod: Vec<JarBytecodeIndex> = mods_with_unknowns
         .par_iter()
         .map(|record| inspect_mod_jar(paths, record))
@@ -528,6 +641,11 @@ pub fn build_unknowns_export(cache: &ScanCache, paths: &AppPaths) -> UnknownsExp
             });
 
         for unk in &record.unknown {
+            if let Some((selected_classes, _)) = &selected_filter
+                && !selected_classes.contains(&unk.class)
+            {
+                continue;
+            }
             let acc = class_map.entry(unk.class.clone()).or_insert_with(|| ClassAcc {
                 loaders: BTreeSet::new(),
                 environments: BTreeSet::new(),
@@ -600,6 +718,11 @@ pub fn build_unknowns_export(cache: &ScanCache, paths: &AppPaths) -> UnknownsExp
         }
 
         for mixin_target in &record.unknown_mixins {
+            if let Some((_, selected_mixins)) = &selected_filter
+                && !selected_mixins.contains(mixin_target)
+            {
+                continue;
+            }
             let acc = mixin_map
                 .entry(mixin_target.clone())
                 .or_insert_with(|| MixinAcc {
@@ -743,6 +866,10 @@ pub fn build_unknowns_export(cache: &ScanCache, paths: &AppPaths) -> UnknownsExp
         scanned_mods_with_unknowns: mods_with_unknowns.len(),
         jars_inspected,
         jars_missing,
+        max_symbols,
+        total_unknown_classes_available,
+        total_unknown_mixins_available,
+        total_unknown_symbols_available,
         unknown_classes: unknown_classes.len(),
         unknown_class_members,
         unknown_mixins: unknown_mixins.len(),
@@ -766,6 +893,7 @@ pub fn export_unknowns_json(
     path: &Path,
     cache: &ScanCache,
     paths: &AppPaths,
+    max_symbols: Option<usize>,
 ) -> Result<UnknownsExportSummary> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -774,7 +902,7 @@ pub fn export_unknowns_json(
             .with_context(|| format!("failed to create export dir {}", parent.display()))?;
     }
 
-    let export = build_unknowns_export(cache, paths);
+    let export = build_unknowns_export(cache, paths, max_symbols);
     let summary = export.summary.clone();
 
     let payload =

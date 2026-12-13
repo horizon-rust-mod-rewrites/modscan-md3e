@@ -1013,12 +1013,16 @@ fn export_unknowns_json_deduplicates_ranks_and_extracts_jar_bytecode_context() {
     };
 
     let out_file = tmp.path().join("exports").join("hopper-unknowns.json");
-    let summary = export_unknowns_json(&out_file, &cache, &paths).expect("export json");
+    let summary = export_unknowns_json(&out_file, &cache, &paths, None).expect("export json");
 
     assert_eq!(summary.total_mods_in_cache, 2);
     assert_eq!(summary.scanned_mods_with_unknowns, 2);
     assert_eq!(summary.jars_inspected, 1);
     assert_eq!(summary.jars_missing, 1);
+    assert_eq!(summary.max_symbols, None);
+    assert_eq!(summary.total_unknown_classes_available, 2);
+    assert_eq!(summary.total_unknown_mixins_available, 1);
+    assert_eq!(summary.total_unknown_symbols_available, 3);
     assert_eq!(summary.unknown_classes, 2);
     assert_eq!(summary.unknown_mixins, 1);
     assert_eq!(summary.total_unknown_symbols, 3);
@@ -1093,4 +1097,77 @@ fn export_unknowns_json_deduplicates_ranks_and_extracts_jar_bytecode_context() {
         vec!["net.minecraft.client.renderer.LevelRenderer"]
     );
     assert_eq!(alpha_mix.mixin_classes[0].methods, vec!["renderSky"]);
+}
+
+#[test]
+fn export_unknowns_json_respects_max_symbols_limit_and_ranks_globally() {
+    use crate::export::build_unknowns_export;
+    use crate::storage::AppPaths;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(tmp.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure dirs");
+
+    let make_mod = |slug: &str, classes: &[&str], mixins: &[&str]| {
+        let mut m = sample_manifest();
+        m.slug = slug.into();
+        m.title = slug.into();
+        let mut rec = ModScanRecord::pending(m, TargetKind::Horizon);
+        rec.verdict = ModVerdict::Partial;
+        rec.unknown = classes
+            .iter()
+            .map(|c| UnknownClass {
+                class: (*c).into(),
+                members: vec!["foo".into()],
+            })
+            .collect();
+        rec.unknown_mixins = mixins.iter().map(|s| (*s).into()).collect();
+        rec
+    };
+
+    // Frequencies:
+    // - net.minecraft.TopClass: 3 mods
+    // - net.minecraft.TopMixin#tick: 2 mods
+    // - net.minecraft.MidClass: 2 mods (1 member -> beats TopMixin on tie because member_count=1 > 0)
+    // - net.minecraft.LowClass: 1 mod
+    // - net.minecraft.LowMixin#render: 1 mod
+    let cache = ScanCache {
+        schema_version: ScanCache::SCHEMA_VERSION,
+        target: TargetKind::Horizon,
+        hopper_commit: "abc1234".into(),
+        hopper_commit_date: "2026-12-13".into(),
+        library_entry_count: 512,
+        updated_at: Utc::now(),
+        mods: vec![
+            make_mod(
+                "m1",
+                &["net.minecraft.TopClass", "net.minecraft.MidClass", "net.minecraft.LowClass"],
+                &["net.minecraft.TopMixin#tick"],
+            ),
+            make_mod(
+                "m2",
+                &["net.minecraft.TopClass", "net.minecraft.MidClass"],
+                &["net.minecraft.TopMixin#tick", "net.minecraft.LowMixin#render"],
+            ),
+            make_mod("m3", &["net.minecraft.TopClass"], &[]),
+        ],
+    };
+
+    let limited = build_unknowns_export(&cache, &paths, Some(3));
+    assert_eq!(limited.summary.max_symbols, Some(3));
+    assert_eq!(limited.summary.total_unknown_classes_available, 3);
+    assert_eq!(limited.summary.total_unknown_mixins_available, 2);
+    assert_eq!(limited.summary.total_unknown_symbols_available, 5);
+    assert_eq!(limited.summary.total_unknown_symbols, 3);
+    assert_eq!(limited.summary.unknown_classes, 2);
+    assert_eq!(limited.summary.unknown_mixins, 1);
+    assert_eq!(limited.unknown_classes[0].class, "net.minecraft.TopClass");
+    assert_eq!(limited.unknown_classes[1].class, "net.minecraft.MidClass");
+    assert_eq!(limited.unknown_mixins[0].target, "net.minecraft.TopMixin#tick");
+
+    // A limit larger than total available exports everything cleanly.
+    let generous = build_unknowns_export(&cache, &paths, Some(100));
+    assert_eq!(generous.summary.total_unknown_symbols, 5);
+    assert_eq!(generous.unknown_classes.len(), 3);
+    assert_eq!(generous.unknown_mixins.len(), 2);
 }

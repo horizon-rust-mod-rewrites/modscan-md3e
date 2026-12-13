@@ -6,7 +6,7 @@
 
 use super::{
     CatalogKindFilter, CatalogSortBy, CatalogStatusFilter, ModScanApp, catalog_status_roles,
-    sym_icon,
+    format_export_limit_step, sym_icon,
 };
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, StatefulInteractiveElement,
@@ -237,18 +237,69 @@ impl ModScanApp {
                 })),
             );
 
-        let export_unknowns_btn =
-            material_button("export-unknowns-json-btn", ButtonVariant::Tonal)
-                .icon(sym_icon("data_object"))
-                .disabled(self.exporting_unknowns || summary.unknown == 0)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.browse_and_export_unknowns_json(window, cx);
-                }))
-                .child(if self.exporting_unknowns {
-                    "Exporting..."
-                } else {
-                    "Export Unknowns JSON"
-                });
+        let export_limit = self.selected_export_limit(cx);
+        let export_limit_label = match export_limit {
+            Some(n) if summary.unknown == 0 || n < summary.unknown => format!("Top {n}"),
+            _ if summary.unknown > 0 => format!("All ({})", summary.unknown),
+            _ => "All".to_string(),
+        };
+        let export_btn_label = if self.exporting_unknowns {
+            "Exporting...".to_string()
+        } else if summary.unknown == 0 {
+            "Export Unknowns JSON".to_string()
+        } else {
+            match export_limit {
+                Some(n) if n < summary.unknown => format!("Export Top {n} JSON"),
+                _ => "Export All Unknowns JSON".to_string(),
+            }
+        };
+
+        let export_controls = div()
+            .flex()
+            .items_center()
+            .gap(rem(10.0))
+            .px(rem(10.0))
+            .py(rem(4.0))
+            .rounded(rem(12.0))
+            .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+            .border_1()
+            .border_color(color(ColorRole::OUTLINE_VARIANT))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rem(8.0))
+                    .child(
+                        div()
+                            .text_size(rem(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .whitespace_nowrap()
+                            .child(format!("Export limit: {export_limit_label}")),
+                    )
+                    .child(
+                        div().w(rem(148.0)).child(
+                            MaterialSlider::new(
+                                &self.export_limit_slider,
+                                "Max unknown symbols to export",
+                            )
+                            .id("export-unknowns-limit-slider")
+                            .size(SliderSize::XSmall)
+                            .stops(true)
+                            .format(format_export_limit_step)
+                            .disabled(self.exporting_unknowns || summary.unknown == 0),
+                        ),
+                    ),
+            )
+            .child(
+                material_button("export-unknowns-json-btn", ButtonVariant::Tonal)
+                    .icon(sym_icon("data_object"))
+                    .disabled(self.exporting_unknowns || summary.unknown == 0)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.browse_and_export_unknowns_json(window, cx);
+                    }))
+                    .child(export_btn_label),
+            );
 
         let toolbar = div()
             .px(rem(16.0))
@@ -271,7 +322,7 @@ impl ModScanApp {
                         ),
                     )
                     .child(sort_controls)
-                    .child(export_unknowns_btn),
+                    .child(export_controls),
             )
             .child(
                 div()

@@ -15,6 +15,7 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_kit::base::input::{InputEvent, InputState};
+use gpui_kit::base::slider::{SliderEvent, SliderState};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::color::themes::{Contrast, ThemeId, ThemeMode};
 use gpui_kit_material::icons::Symbol;
@@ -44,6 +45,33 @@ pub fn sym_icon(name: &str) -> Symbol {
     Symbol::named(name)
         .or_else(|| Symbol::named("apps"))
         .expect("fallback material symbol exists")
+}
+
+/// Discrete stops for the Unknowns JSON export limit slider (`None` = export all).
+pub const EXPORT_LIMIT_STOPS: &[Option<usize>] = &[
+    Some(10),
+    Some(25),
+    Some(50),
+    Some(100),
+    Some(250),
+    Some(500),
+    Some(1000),
+    None,
+];
+
+/// Default slider stop index (`Some(100)` — keeps agent token usage and PR diffs manageable).
+pub const DEFAULT_EXPORT_LIMIT_STOP: usize = 3;
+
+pub fn export_limit_for_step(step: f32) -> Option<usize> {
+    let idx = (step.round().max(0.0) as usize).min(EXPORT_LIMIT_STOPS.len() - 1);
+    EXPORT_LIMIT_STOPS[idx]
+}
+
+pub fn format_export_limit_step(step: f32) -> SharedString {
+    match export_limit_for_step(step) {
+        Some(n) => format!("{n}").into(),
+        None => "All".into(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -239,6 +267,7 @@ pub struct ModScanApp {
 
     pub updating: Option<UpdateBannerState>,
     pub exporting_unknowns: bool,
+    pub export_limit_slider: Entity<SliderState>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub snackbar: Option<SnackbarNotice>,
 
@@ -352,6 +381,20 @@ impl ModScanApp {
         })
         .detach();
 
+        let export_limit_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max((EXPORT_LIMIT_STOPS.len() - 1) as f32)
+                .step(1.0)
+                .default_value(DEFAULT_EXPORT_LIMIT_STOP as f32)
+        });
+        cx.subscribe(&export_limit_slider, |_, _, event: &SliderEvent, cx| {
+            if matches!(event, SliderEvent::Change(_) | SliderEvent::Release(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+
         let add_dialog = AddModDialogState::new(window, cx);
         let selected_slug = horizon_cache.mods.first().map(|m| m.manifest.slug.clone());
 
@@ -381,6 +424,7 @@ impl ModScanApp {
             confirm_delete_all: false,
             updating: None,
             exporting_unknowns: false,
+            export_limit_slider,
             cancel_flag: None,
             snackbar: None,
             active_page: AppPage::Mods,
@@ -1241,6 +1285,10 @@ impl ModScanApp {
     /// Open a native Save File dialog and export a deduplicated symbol-centric JSON report of
     /// all unknown classes and unknown mixins across all scanned mods, enriched with bytecode
     /// reference context from locally cached JARs via `hopper_core::classfile`.
+    pub fn selected_export_limit(&self, cx: &Context<Self>) -> Option<usize> {
+        export_limit_for_step(self.export_limit_slider.read(cx).value().end())
+    }
+
     pub fn browse_and_export_unknowns_json(
         &mut self,
         window: &mut Window,
@@ -1249,10 +1297,15 @@ impl ModScanApp {
         if self.exporting_unknowns {
             return;
         }
+        let max_symbols = self.selected_export_limit(cx);
         let default_dir = self.paths.exports_dir();
         let _ = std::fs::create_dir_all(&default_dir);
         let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-        let suggested = format!("hopper-unknowns-{ts}.json");
+        let scope_tag = match max_symbols {
+            Some(n) => format!("top{n}"),
+            None => "all".to_string(),
+        };
+        let suggested = format!("hopper-unknowns-{scope_tag}-{ts}.json");
 
         let picked = cx.prompt_for_new_path(&default_dir, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
@@ -1264,9 +1317,14 @@ impl ModScanApp {
                 .update(|_, cx| {
                     this.update(cx, |app, cx| {
                         app.exporting_unknowns = true;
+                        let limit_note = match max_symbols {
+                            Some(n) => format!("top {n} unknowns"),
+                            None => "all unknowns".to_string(),
+                        };
                         app.snackbar = Some(SnackbarNotice {
-                            message: "Inspecting cached JARs and exporting unknowns JSON..."
-                                .into(),
+                            message: format!(
+                                "Inspecting cached JARs and exporting {limit_note} JSON..."
+                            ),
                             retry_update: false,
                         });
                         cx.notify();
@@ -1284,24 +1342,40 @@ impl ModScanApp {
             let path_for_task = out_path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { export_unknowns_json(&path_for_task, &cache, &paths) })
+                .spawn(async move {
+                    export_unknowns_json(&path_for_task, &cache, &paths, max_symbols)
+                })
                 .await;
 
             let _ = cx.update(|_, cx| {
                 let _ = this.update(cx, |app, cx| {
                     app.exporting_unknowns = false;
                     app.snackbar = Some(match result {
-                        Ok(summary) => SnackbarNotice {
-                            message: format!(
-                                "Exported {} unknown classes and {} unknown mixins ({}/{} JARs inspected) to {}",
-                                summary.unknown_classes,
-                                summary.unknown_mixins,
-                                summary.jars_inspected,
-                                summary.scanned_mods_with_unknowns,
-                                out_path.display()
-                            ),
-                            retry_update: false,
-                        },
+                        Ok(summary) => {
+                            let scope = if summary.total_unknown_symbols
+                                < summary.total_unknown_symbols_available
+                            {
+                                format!(
+                                    "{}/{}",
+                                    summary.total_unknown_symbols,
+                                    summary.total_unknown_symbols_available
+                                )
+                            } else {
+                                summary.total_unknown_symbols.to_string()
+                            };
+                            SnackbarNotice {
+                                message: format!(
+                                    "Exported {} unknowns ({} classes, {} mixins; {}/{} JARs inspected) to {}",
+                                    scope,
+                                    summary.unknown_classes,
+                                    summary.unknown_mixins,
+                                    summary.jars_inspected,
+                                    summary.scanned_mods_with_unknowns,
+                                    out_path.display()
+                                ),
+                                retry_update: false,
+                            }
+                        }
                         Err(err) => SnackbarNotice {
                             message: format!("Unknowns JSON export failed: {err:#}"),
                             retry_update: false,
