@@ -237,6 +237,19 @@ impl ModScanApp {
                 })),
             );
 
+        let export_unknowns_btn =
+            material_button("export-unknowns-json-btn", ButtonVariant::Tonal)
+                .icon(sym_icon("data_object"))
+                .disabled(self.exporting_unknowns || summary.unknown == 0)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.browse_and_export_unknowns_json(window, cx);
+                }))
+                .child(if self.exporting_unknowns {
+                    "Exporting..."
+                } else {
+                    "Export Unknowns JSON"
+                });
+
         let toolbar = div()
             .px(rem(16.0))
             .pb(rem(10.0))
@@ -257,7 +270,8 @@ impl ModScanApp {
                                 .density(SearchFieldDensity::Compact),
                         ),
                     )
-                    .child(sort_controls),
+                    .child(sort_controls)
+                    .child(export_unknowns_btn),
             )
             .child(
                 div()

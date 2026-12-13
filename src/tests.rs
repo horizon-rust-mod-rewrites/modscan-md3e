@@ -793,3 +793,304 @@ fn collect_deduplicated_symbols_merges_classes_mixins_and_members_across_mods() 
     assert_eq!(unk_mixin.symbol, "net.minecraft.client.renderer.LevelRenderer");
     assert_eq!(unk_mixin.mods.len(), 2);
 }
+
+/// Build a minimal valid JVM `.class` byte slice with a class name, optional member references,
+/// and optional `@Mixin(value = target)` + `@Inject(method = method_name)` annotations so
+/// `hopper_core::classfile::parse` extracts real bytecode refs and mixin targets.
+fn make_minimal_class_bytes(
+    internal_name: &str,
+    member_refs: &[(&str, &str)],
+    mixin_target_and_method: Option<(&str, &str)>,
+) -> Vec<u8> {
+    let mut cp: Vec<Vec<u8>> = Vec::new();
+    let add_utf8 = |cp: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+        let mut entry = vec![1u8];
+        entry.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        entry.extend_from_slice(s.as_bytes());
+        cp.push(entry);
+        cp.len() as u16
+    };
+    let add_class = |cp: &mut Vec<Vec<u8>>, name_idx: u16| -> u16 {
+        let mut entry = vec![7u8];
+        entry.extend_from_slice(&name_idx.to_be_bytes());
+        cp.push(entry);
+        cp.len() as u16
+    };
+    let add_nat = |cp: &mut Vec<Vec<u8>>, name_idx: u16, desc_idx: u16| -> u16 {
+        let mut entry = vec![12u8];
+        entry.extend_from_slice(&name_idx.to_be_bytes());
+        entry.extend_from_slice(&desc_idx.to_be_bytes());
+        cp.push(entry);
+        cp.len() as u16
+    };
+    let add_methodref = |cp: &mut Vec<Vec<u8>>, cls_idx: u16, nat_idx: u16| -> u16 {
+        let mut entry = vec![10u8];
+        entry.extend_from_slice(&cls_idx.to_be_bytes());
+        entry.extend_from_slice(&nat_idx.to_be_bytes());
+        cp.push(entry);
+        cp.len() as u16
+    };
+
+    let this_utf8 = add_utf8(&mut cp, internal_name);
+    let this_cls = add_class(&mut cp, this_utf8);
+    let super_utf8 = add_utf8(&mut cp, "java/lang/Object");
+    let super_cls = add_class(&mut cp, super_utf8);
+    let void_desc = add_utf8(&mut cp, "()V");
+
+    for (ref_cls, ref_mem) in member_refs {
+        let rc_u = add_utf8(&mut cp, ref_cls);
+        let rc_c = add_class(&mut cp, rc_u);
+        let rm_u = add_utf8(&mut cp, ref_mem);
+        let nat = add_nat(&mut cp, rm_u, void_desc);
+        let _ = add_methodref(&mut cp, rc_c, nat);
+    }
+
+    let mut method_section = Vec::new();
+    let mut class_attrs = Vec::new();
+
+    if let Some((target_internal, target_method)) = mixin_target_and_method {
+        let ria_utf8 = add_utf8(&mut cp, "RuntimeInvisibleAnnotations");
+        let mixin_ty = add_utf8(&mut cp, "Lorg/spongepowered/asm/mixin/Mixin;");
+        let value_key = add_utf8(&mut cp, "value");
+        let target_desc = add_utf8(&mut cp, &format!("L{target_internal};"));
+        let inject_ty = add_utf8(&mut cp, "Lorg/spongepowered/asm/mixin/injection/Inject;");
+        let method_key = add_utf8(&mut cp, "method");
+        let method_val = add_utf8(&mut cp, target_method);
+        let hook_name = add_utf8(&mut cp, "onHook");
+
+        // Class-level @Mixin(value = { L<target>; })
+        let mut cls_ann = Vec::new();
+        cls_ann.extend_from_slice(&1u16.to_be_bytes()); // num_annotations
+        cls_ann.extend_from_slice(&mixin_ty.to_be_bytes());
+        cls_ann.extend_from_slice(&1u16.to_be_bytes()); // num_element_value_pairs
+        cls_ann.extend_from_slice(&value_key.to_be_bytes());
+        cls_ann.push(b'[');
+        cls_ann.extend_from_slice(&1u16.to_be_bytes());
+        cls_ann.push(b'c');
+        cls_ann.extend_from_slice(&target_desc.to_be_bytes());
+
+        class_attrs.extend_from_slice(&1u16.to_be_bytes()); // attributes_count
+        class_attrs.extend_from_slice(&ria_utf8.to_be_bytes());
+        class_attrs.extend_from_slice(&(cls_ann.len() as u32).to_be_bytes());
+        class_attrs.extend_from_slice(&cls_ann);
+
+        // Method-level @Inject(method = { "<target_method>" })
+        let mut m_ann = Vec::new();
+        m_ann.extend_from_slice(&1u16.to_be_bytes());
+        m_ann.extend_from_slice(&inject_ty.to_be_bytes());
+        m_ann.extend_from_slice(&1u16.to_be_bytes());
+        m_ann.extend_from_slice(&method_key.to_be_bytes());
+        m_ann.push(b'[');
+        m_ann.extend_from_slice(&1u16.to_be_bytes());
+        m_ann.push(b's');
+        m_ann.extend_from_slice(&method_val.to_be_bytes());
+
+        method_section.extend_from_slice(&1u16.to_be_bytes()); // methods_count
+        method_section.extend_from_slice(&0x0001u16.to_be_bytes()); // ACC_PUBLIC
+        method_section.extend_from_slice(&hook_name.to_be_bytes());
+        method_section.extend_from_slice(&void_desc.to_be_bytes());
+        method_section.extend_from_slice(&1u16.to_be_bytes()); // method attributes_count
+        method_section.extend_from_slice(&ria_utf8.to_be_bytes());
+        method_section.extend_from_slice(&(m_ann.len() as u32).to_be_bytes());
+        method_section.extend_from_slice(&m_ann);
+    } else {
+        method_section.extend_from_slice(&0u16.to_be_bytes()); // methods_count = 0
+        class_attrs.extend_from_slice(&0u16.to_be_bytes()); // attributes_count = 0
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // minor
+    out.extend_from_slice(&61u16.to_be_bytes()); // major (Java 17)
+    out.extend_from_slice(&((cp.len() + 1) as u16).to_be_bytes());
+    for entry in cp {
+        out.extend_from_slice(&entry);
+    }
+    out.extend_from_slice(&0x0021u16.to_be_bytes()); // access_flags
+    out.extend_from_slice(&this_cls.to_be_bytes());
+    out.extend_from_slice(&super_cls.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // interfaces_count
+    out.extend_from_slice(&0u16.to_be_bytes()); // fields_count
+    out.extend_from_slice(&method_section);
+    out.extend_from_slice(&class_attrs);
+    out
+}
+
+#[test]
+fn export_unknowns_json_deduplicates_ranks_and_extracts_jar_bytecode_context() {
+    use crate::export::{UnknownsExport, export_unknowns_json};
+    use crate::storage::AppPaths;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(tmp.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure dirs");
+
+    // Build a real cached JAR for alpha-mod with:
+    // - `com/example/alpha/ChunkHelper.class` referencing `net/minecraft/world/level/CustomChunk#getLight` & `#setDirty`
+    // - `com/example/alpha/mixin/LevelRendererMixin.class` targeting `net/minecraft/client/renderer/LevelRenderer#renderSky`
+    let helper_class = make_minimal_class_bytes(
+        "com/example/alpha/ChunkHelper",
+        &[
+            ("net/minecraft/world/level/CustomChunk", "getLight"),
+            ("net/minecraft/world/level/CustomChunk", "setDirty"),
+        ],
+        None,
+    );
+    let mixin_class = make_minimal_class_bytes(
+        "com/example/alpha/mixin/LevelRendererMixin",
+        &[],
+        Some(("net/minecraft/client/renderer/LevelRenderer", "renderSky")),
+    );
+
+    let mut jar_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut jar_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("com/example/alpha/ChunkHelper.class", opts)
+            .unwrap();
+        zw.write_all(&helper_class).unwrap();
+        zw.start_file("com/example/alpha/mixin/LevelRendererMixin.class", opts)
+            .unwrap();
+        zw.write_all(&mixin_class).unwrap();
+        zw.finish().unwrap();
+    }
+    let jar_bytes = jar_buf.into_inner();
+    let alpha_sha1 = sha1_hex(&jar_bytes);
+    std::fs::write(paths.jar_path(&alpha_sha1), &jar_bytes).expect("write cached jar");
+
+    let mut m1 = sample_manifest();
+    m1.slug = "alpha-mod".into();
+    m1.title = "Alpha Mod".into();
+    m1.loader = "fabric".into();
+    m1.sha1 = alpha_sha1.clone();
+    m1.modrinth_url = "https://modrinth.com/mod/alpha-mod".into();
+    m1.release_url = "https://modrinth.com/mod/alpha-mod/version/v1".into();
+    m1.source_url = "https://github.com/example/alpha-mod".into();
+
+    let mut rec1 = ModScanRecord::pending(m1, TargetKind::Horizon);
+    rec1.verdict = ModVerdict::Partial;
+    rec1.environment = "client".into();
+    rec1.sha1.scanned_sha1 = Some(alpha_sha1.clone());
+    rec1.unknown = vec![UnknownClass {
+        class: "net.minecraft.world.level.CustomChunk".into(),
+        members: vec!["getLight".into(), "setDirty".into()],
+    }];
+    rec1.unknown_mixins = vec!["net.minecraft.client.renderer.LevelRenderer#renderSky".into()];
+
+    // Second mod (`beta-mod`) has NO cached JAR on disk (tests graceful fallback) and uses neoforge.
+    let mut m2 = sample_manifest();
+    m2.slug = "beta-mod".into();
+    m2.title = "Beta Mod".into();
+    m2.loader = "neoforge".into();
+    m2.sha1 = "deadbeef".into();
+    m2.modrinth_url = "https://modrinth.com/mod/beta-mod".into();
+    m2.release_url = "https://modrinth.com/mod/beta-mod/version/v2".into();
+    m2.source_url = String::new();
+
+    let mut rec2 = ModScanRecord::pending(m2, TargetKind::Horizon);
+    rec2.verdict = ModVerdict::NeedsAPerson;
+    rec2.environment = "*".into();
+    rec2.unknown = vec![
+        UnknownClass {
+            class: "net.minecraft.world.level.CustomChunk".into(),
+            members: vec!["setDirty".into(), "getPos".into()],
+        },
+        UnknownClass {
+            class: "net.neoforged.neoforge.common.RareHelper".into(),
+            members: vec!["doThing".into()],
+        },
+    ];
+    rec2.unknown_mixins = vec!["net.minecraft.client.renderer.LevelRenderer#renderSky".into()];
+
+    let cache = ScanCache {
+        schema_version: ScanCache::SCHEMA_VERSION,
+        target: TargetKind::Horizon,
+        hopper_commit: "abc1234".into(),
+        hopper_commit_date: "2026-12-13".into(),
+        library_entry_count: 512,
+        updated_at: Utc::now(),
+        mods: vec![rec1, rec2],
+    };
+
+    let out_file = tmp.path().join("exports").join("hopper-unknowns.json");
+    let summary = export_unknowns_json(&out_file, &cache, &paths).expect("export json");
+
+    assert_eq!(summary.total_mods_in_cache, 2);
+    assert_eq!(summary.scanned_mods_with_unknowns, 2);
+    assert_eq!(summary.jars_inspected, 1);
+    assert_eq!(summary.jars_missing, 1);
+    assert_eq!(summary.unknown_classes, 2);
+    assert_eq!(summary.unknown_mixins, 1);
+    assert_eq!(summary.total_unknown_symbols, 3);
+
+    let parsed: UnknownsExport =
+        serde_json::from_slice(&std::fs::read(&out_file).unwrap()).expect("valid json");
+    assert_eq!(parsed.schema_version, UnknownsExport::SCHEMA_VERSION);
+    assert_eq!(parsed.hopper_commit, "abc1234");
+    assert_eq!(parsed.unknown_classes.len(), 2);
+
+    // Ranked by mod_count descending: CustomChunk (2 mods) comes before RareHelper (1 mod)
+    let first_cls = &parsed.unknown_classes[0];
+    assert_eq!(first_cls.class, "net.minecraft.world.level.CustomChunk");
+    assert_eq!(first_cls.package, "net.minecraft.world.level");
+    assert_eq!(first_cls.mod_count, 2);
+    assert_eq!(first_cls.loaders, vec!["fabric", "neoforge"]);
+    assert_eq!(first_cls.members, vec!["getLight", "getPos", "setDirty"]);
+    // `setDirty` is used by 2 mods, so it must rank first in member_usage
+    assert_eq!(first_cls.member_usage[0].member, "setDirty");
+    assert_eq!(first_cls.member_usage[0].mod_count, 2);
+    assert!(first_cls.seen_in.contains(&"https://modrinth.com/mod/alpha-mod".to_string()));
+    assert!(first_cls.seen_in.contains(&"https://github.com/example/alpha-mod".to_string()));
+
+    // Alpha Mod's bytecode context was extracted from the real JAR
+    let alpha_ctx = first_cls
+        .mods
+        .iter()
+        .find(|m| m.slug == "alpha-mod")
+        .expect("alpha-mod context");
+    assert!(alpha_ctx.jar_inspected);
+    assert_eq!(alpha_ctx.referencing_classes.len(), 1);
+    assert_eq!(
+        alpha_ctx.referencing_classes[0].class_name,
+        "com.example.alpha.ChunkHelper"
+    );
+    assert!(!alpha_ctx.referencing_classes[0].is_mixin);
+    assert_eq!(
+        alpha_ctx.referencing_classes[0].members_referenced,
+        vec!["getLight", "setDirty"]
+    );
+
+    // Beta Mod gracefully falls back when its cached JAR is absent
+    let beta_ctx = first_cls
+        .mods
+        .iter()
+        .find(|m| m.slug == "beta-mod")
+        .expect("beta-mod context");
+    assert!(!beta_ctx.jar_inspected);
+    assert!(beta_ctx.referencing_classes.is_empty());
+
+    // Unknown mixin splits class/method and extracts `@Mixin` class context from Alpha Mod's JAR
+    assert_eq!(parsed.unknown_mixins.len(), 1);
+    let mix = &parsed.unknown_mixins[0];
+    assert_eq!(mix.target, "net.minecraft.client.renderer.LevelRenderer#renderSky");
+    assert_eq!(mix.class, "net.minecraft.client.renderer.LevelRenderer");
+    assert_eq!(mix.method.as_deref(), Some("renderSky"));
+    assert_eq!(mix.package, "net.minecraft.client.renderer");
+    assert_eq!(mix.mod_count, 2);
+    let alpha_mix = mix
+        .mods
+        .iter()
+        .find(|m| m.slug == "alpha-mod")
+        .expect("alpha-mod mixin context");
+    assert!(alpha_mix.jar_inspected);
+    assert_eq!(alpha_mix.mixin_classes.len(), 1);
+    assert_eq!(
+        alpha_mix.mixin_classes[0].mixin_class,
+        "com.example.alpha.mixin.LevelRendererMixin"
+    );
+    assert_eq!(
+        alpha_mix.mixin_classes[0].targets,
+        vec!["net.minecraft.client.renderer.LevelRenderer"]
+    );
+    assert_eq!(alpha_mix.mixin_classes[0].methods, vec!["renderSky"]);
+}

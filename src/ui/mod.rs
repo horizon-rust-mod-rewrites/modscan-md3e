@@ -20,7 +20,7 @@ use gpui_kit_material::color::themes::{Contrast, ThemeId, ThemeMode};
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::{prelude::*, theme};
 use modscan_md3e::custom_mod::clear_user_mods;
-use modscan_md3e::export::export_summary_csv;
+use modscan_md3e::export::{export_summary_csv, export_unknowns_json};
 use modscan_md3e::manifest::load_manifest_from_path;
 use modscan_md3e::model::{
     AUTOSCROLL_DEADZONE_PX, AggregateStats, CatalogStatus, CatalogSummary, CatalogSymbolKey,
@@ -238,6 +238,7 @@ pub struct ModScanApp {
     pub confirm_delete_all: bool,
 
     pub updating: Option<UpdateBannerState>,
+    pub exporting_unknowns: bool,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub snackbar: Option<SnackbarNotice>,
 
@@ -379,6 +380,7 @@ impl ModScanApp {
             add_dialog,
             confirm_delete_all: false,
             updating: None,
+            exporting_unknowns: false,
             cancel_flag: None,
             snackbar: None,
             active_page: AppPage::Mods,
@@ -1234,6 +1236,82 @@ impl ModScanApp {
             }
         }
         cx.notify();
+    }
+
+    /// Open a native Save File dialog and export a deduplicated symbol-centric JSON report of
+    /// all unknown classes and unknown mixins across all scanned mods, enriched with bytecode
+    /// reference context from locally cached JARs via `hopper_core::classfile`.
+    pub fn browse_and_export_unknowns_json(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exporting_unknowns {
+            return;
+        }
+        let default_dir = self.paths.exports_dir();
+        let _ = std::fs::create_dir_all(&default_dir);
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let suggested = format!("hopper-unknowns-{ts}.json");
+
+        let picked = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = picked.await else {
+                return;
+            };
+
+            let maybe_inputs = cx
+                .update(|_, cx| {
+                    this.update(cx, |app, cx| {
+                        app.exporting_unknowns = true;
+                        app.snackbar = Some(SnackbarNotice {
+                            message: "Inspecting cached JARs and exporting unknowns JSON..."
+                                .into(),
+                            retry_update: false,
+                        });
+                        cx.notify();
+                        (app.active_cache().clone(), app.paths.clone())
+                    })
+                    .ok()
+                })
+                .ok()
+                .flatten();
+
+            let Some((cache, paths)) = maybe_inputs else {
+                return;
+            };
+
+            let path_for_task = out_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { export_unknowns_json(&path_for_task, &cache, &paths) })
+                .await;
+
+            let _ = cx.update(|_, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.exporting_unknowns = false;
+                    app.snackbar = Some(match result {
+                        Ok(summary) => SnackbarNotice {
+                            message: format!(
+                                "Exported {} unknown classes and {} unknown mixins ({}/{} JARs inspected) to {}",
+                                summary.unknown_classes,
+                                summary.unknown_mixins,
+                                summary.jars_inspected,
+                                summary.scanned_mods_with_unknowns,
+                                out_path.display()
+                            ),
+                            retry_update: false,
+                        },
+                        Err(err) => SnackbarNotice {
+                            message: format!("Unknowns JSON export failed: {err:#}"),
+                            retry_update: false,
+                        },
+                    });
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
