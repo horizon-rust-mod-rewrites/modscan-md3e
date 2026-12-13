@@ -664,3 +664,132 @@ fn clear_user_mods_removes_all_persisted_entries() {
     assert_eq!(cleared, 2);
     assert!(load_user_manifest(&paths.user_manifest_path()).unwrap().is_empty());
 }
+
+#[test]
+fn autoscroll_step_respects_deadzone_sign_and_clamp() {
+    use crate::model::{AUTOSCROLL_DEADZONE_PX, compute_autoscroll_step};
+
+    assert_eq!(compute_autoscroll_step(0.0), 0.0);
+    assert_eq!(compute_autoscroll_step(AUTOSCROLL_DEADZONE_PX), 0.0);
+    assert_eq!(compute_autoscroll_step(-AUTOSCROLL_DEADZONE_PX), 0.0);
+
+    let slow_down = compute_autoscroll_step(25.0);
+    let fast_down = compute_autoscroll_step(150.0);
+    assert!(slow_down > 0.0);
+    assert!(fast_down > slow_down);
+    assert_eq!(compute_autoscroll_step(-25.0), -slow_down);
+
+    // Extreme cursor distances clamp smoothly at ±80 px/tick
+    assert_eq!(compute_autoscroll_step(5000.0), 80.0);
+    assert_eq!(compute_autoscroll_step(-5000.0), -80.0);
+}
+
+#[test]
+fn collect_deduplicated_symbols_merges_classes_mixins_and_members_across_mods() {
+    use crate::model::{
+        CatalogStatus, CatalogSummary, SymbolKind, collect_deduplicated_symbols,
+    };
+
+    let mut m1 = sample_manifest();
+    m1.slug = "alpha-mod".into();
+    m1.title = "Alpha Mod".into();
+    let mut rec1 = ModScanRecord::pending(m1, TargetKind::Horizon);
+    rec1.verdict = ModVerdict::Partial;
+    rec1.mapped = vec![
+        MappedApi {
+            entry_id: "events/tick".into(),
+            fabric_class: "net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents".into(),
+            fabric_member: Some("END_SERVER_TICK".into()),
+            via: "call".into(),
+            status: MappingStatus::Direct,
+            shown: "hook server_tick_post".into(),
+            notes: "Runs every server tick.".into(),
+        },
+        MappedApi {
+            entry_id: "mixin/player-jump".into(),
+            fabric_class: "net.minecraft.world.entity.LivingEntity".into(),
+            fabric_member: Some("jumpFromGround".into()),
+            via: "mixin".into(),
+            status: MappingStatus::Partial,
+            shown: "hook entity_jump".into(),
+            notes: "Partial hook.".into(),
+        },
+        MappedApi {
+            entry_id: "missing/toast".into(),
+            fabric_class: "net.minecraft.client.gui.components.toasts.ToastManager".into(),
+            fabric_member: Some("addToast".into()),
+            via: "call".into(),
+            status: MappingStatus::Missing,
+            shown: "no Horizon API yet".into(),
+            notes: "Not implemented.".into(),
+        },
+    ];
+    rec1.unknown = vec![UnknownClass {
+        class: "net.minecraft.world.level.CustomChunk".into(),
+        members: vec!["getLight".into(), "setDirty".into()],
+    }];
+    rec1.unknown_mixins = vec!["net.minecraft.client.renderer.LevelRenderer".into()];
+
+    let mut m2 = sample_manifest();
+    m2.slug = "beta-mod".into();
+    m2.title = "Beta Mod".into();
+    let mut rec2 = ModScanRecord::pending(m2, TargetKind::Horizon);
+    rec2.verdict = ModVerdict::Partial;
+    rec2.mapped = vec![MappedApi {
+        entry_id: "events/tick".into(),
+        fabric_class: "net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents".into(),
+        fabric_member: Some("END_SERVER_TICK".into()),
+        via: "call".into(),
+        status: MappingStatus::Direct,
+        shown: "hook server_tick_post".into(),
+        notes: "Runs every server tick.".into(),
+    }];
+    rec2.unknown = vec![UnknownClass {
+        class: "net.minecraft.world.level.CustomChunk".into(),
+        members: vec!["setDirty".into(), "getPos".into()],
+    }];
+    rec2.unknown_mixins = vec!["net.minecraft.client.renderer.LevelRenderer".into()];
+
+    let symbols = collect_deduplicated_symbols(&[rec1, rec2]);
+    let summary = CatalogSummary::compute(&symbols);
+
+    assert_eq!(summary.total, 5);
+    assert_eq!(summary.direct, 1);
+    assert_eq!(summary.partial, 1);
+    assert_eq!(summary.missing, 1);
+    assert_eq!(summary.unknown, 2);
+    assert_eq!(summary.classes, 3);
+    assert_eq!(summary.mixins, 2);
+    assert_eq!(summary.unknown_classes, 1);
+    assert_eq!(summary.unknown_mixins, 1);
+
+    // Direct tick event is shared by both mods and deduplicated
+    let direct_sym = symbols
+        .iter()
+        .find(|s| s.status == CatalogStatus::Direct)
+        .expect("direct symbol present");
+    assert_eq!(direct_sym.kind, SymbolKind::Class);
+    assert_eq!(
+        direct_sym.mods,
+        vec![
+            ("alpha-mod".to_string(), "Alpha Mod".to_string()),
+            ("beta-mod".to_string(), "Beta Mod".to_string()),
+        ]
+    );
+
+    // Unknown class merges and deduplicates members across mods
+    let unk_class = symbols
+        .iter()
+        .find(|s| s.status == CatalogStatus::Unknown && s.kind == SymbolKind::Class)
+        .expect("unknown class present");
+    assert_eq!(unk_class.members, vec!["getLight", "getPos", "setDirty"]);
+    assert_eq!(unk_class.mods.len(), 2);
+
+    // Unknown mixin is deduplicated across both mods
+    let unk_mixin = symbols
+        .iter()
+        .find(|s| s.status == CatalogStatus::Unknown && s.kind == SymbolKind::Mixin)
+        .expect("unknown mixin present");
+    assert_eq!(unk_mixin.symbol, "net.minecraft.client.renderer.LevelRenderer");
+    assert_eq!(unk_mixin.mods.len(), 2);
+}

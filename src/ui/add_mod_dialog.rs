@@ -422,6 +422,7 @@ impl ModScanApp {
                             }
                             app.recompute_diffs();
                             app.recompute_filtered(cx);
+                            app.recompute_catalog(cx);
 
                             let message = if let Some(msg) = single_summary {
                                 msg

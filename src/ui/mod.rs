@@ -1,6 +1,7 @@
 //! Root Material 3 Expressive GPUI application shell (`TopAppBar` + 3-column Filters | Mod List | Mod Detail + `Snackbar`).
 
 mod add_mod_dialog;
+mod catalog;
 mod detail;
 mod mod_list;
 mod overview;
@@ -8,8 +9,10 @@ mod overview;
 use add_mod_dialog::AddModDialogState;
 
 use gpui::{
-    App, Context, Entity, FontWeight, IntoElement, PathPromptOptions, Render, SharedString,
-    Styled, Window, div, prelude::*, px,
+    App, Context, Entity, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
+    ScrollEvent, SharedString, Styled, UniformListScrollHandle, Window, div, point,
+    prelude::*, px,
 };
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit_material::color::ColorRole;
@@ -20,8 +23,10 @@ use modscan_md3e::custom_mod::clear_user_mods;
 use modscan_md3e::export::export_summary_csv;
 use modscan_md3e::manifest::load_manifest_from_path;
 use modscan_md3e::model::{
-    AggregateStats, ExistingRewrite, LicenseVerdict, MappingStatus, ModManifestEntry,
-    ModScanRecord, ModSide, ModVerdict, ScanCache, TargetKind, load_existing_rewrites,
+    AUTOSCROLL_DEADZONE_PX, AggregateStats, CatalogStatus, CatalogSummary, CatalogSymbolKey,
+    DeduplicatedSymbol, ExistingRewrite, LicenseVerdict, MappingStatus, ModManifestEntry,
+    ModScanRecord, ModSide, ModVerdict, ScanCache, SymbolKind, TargetKind,
+    collect_deduplicated_symbols, compute_autoscroll_step, load_existing_rewrites,
 };
 use modscan_md3e::storage::{
     AppPaths, load_scan_cache, merge_manifests, save_scan_cache_atomic, save_user_manifest_atomic,
@@ -111,6 +116,74 @@ pub enum ApiStatusFilter {
     Direct,
     Partial,
     Missing,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppPage {
+    #[default]
+    Mods,
+    Catalog,
+}
+
+impl AppPage {
+    pub fn id(self) -> &'static str {
+        match self {
+            AppPage::Mods => "mods",
+            AppPage::Catalog => "catalog",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "catalog" => AppPage::Catalog,
+            _ => AppPage::Mods,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogStatusFilter {
+    #[default]
+    All,
+    Direct,
+    Partial,
+    Missing,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogKindFilter {
+    #[default]
+    All,
+    Class,
+    Mixin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogSortBy {
+    #[default]
+    ModCount,
+    Name,
+    Status,
+}
+
+impl CatalogSortBy {
+    pub fn label(self) -> &'static str {
+        match self {
+            CatalogSortBy::ModCount => "Most used",
+            CatalogSortBy::Name => "Name",
+            CatalogSortBy::Status => "Status",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AutoScrollState {
+    pub handle: ScrollHandle,
+    pub origin: Point<Pixels>,
+    pub cursor: Point<Pixels>,
+    pub dragged_while_down: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +240,24 @@ pub struct ModScanApp {
     pub updating: Option<UpdateBannerState>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub snackbar: Option<SnackbarNotice>,
+
+    pub active_page: AppPage,
+    pub catalog_search_input: Entity<InputState>,
+    pub catalog_status_filter: CatalogStatusFilter,
+    pub catalog_kind_filter: CatalogKindFilter,
+    pub catalog_sort_by: CatalogSortBy,
+    pub catalog_sort_desc: bool,
+    pub catalog_symbols: Vec<DeduplicatedSymbol>,
+    pub catalog_summary: CatalogSummary,
+    pub catalog_filtered: Vec<usize>,
+    pub selected_catalog_key: Option<CatalogSymbolKey>,
+
+    pub filters_scroll: ScrollHandle,
+    pub mod_list_scroll: UniformListScrollHandle,
+    pub detail_scroll: ScrollHandle,
+    pub catalog_list_scroll: UniformListScrollHandle,
+    pub catalog_detail_scroll: ScrollHandle,
+    pub auto_scroll: Option<AutoScrollState>,
 
     pub filtered_indices: Vec<usize>,
     pub diff_slugs: HashMap<String, bool>,
@@ -229,7 +320,11 @@ impl ModScanApp {
                 .placeholder("Search mod name, slug, loader, side, or class...")
         });
         let symbol_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter mapped symbols in this mod...")
+            InputState::new(window, cx).placeholder("Filter symbols in this mod...")
+        });
+        let catalog_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search deduplicated class, mixin, mapping, member, or mod...")
         });
 
         // Subscribe to search inputs so typing refreshes filtering live
@@ -243,6 +338,14 @@ impl ModScanApp {
 
         cx.subscribe(&symbol_search_input, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&catalog_search_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.recompute_catalog_filtered(cx);
                 cx.notify();
             }
         })
@@ -278,11 +381,28 @@ impl ModScanApp {
             updating: None,
             cancel_flag: None,
             snackbar: None,
+            active_page: AppPage::Mods,
+            catalog_search_input,
+            catalog_status_filter: CatalogStatusFilter::All,
+            catalog_kind_filter: CatalogKindFilter::All,
+            catalog_sort_by: CatalogSortBy::ModCount,
+            catalog_sort_desc: true,
+            catalog_symbols: Vec::new(),
+            catalog_summary: CatalogSummary::default(),
+            catalog_filtered: Vec::new(),
+            selected_catalog_key: None,
+            filters_scroll: ScrollHandle::new(),
+            mod_list_scroll: UniformListScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            catalog_list_scroll: UniformListScrollHandle::new(),
+            catalog_detail_scroll: ScrollHandle::new(),
+            auto_scroll: None,
             filtered_indices: Vec::new(),
             diff_slugs: HashMap::new(),
         };
         app.recompute_diffs();
         app.recompute_filtered(cx);
+        app.recompute_catalog(cx);
         app
     }
 
@@ -454,8 +574,212 @@ impl ModScanApp {
         if self.active_target != target {
             self.active_target = target;
             self.recompute_filtered(cx);
+            self.recompute_catalog(cx);
             cx.notify();
         }
+    }
+
+    pub fn set_page(&mut self, page: AppPage, cx: &mut Context<Self>) {
+        if self.active_page != page {
+            self.stop_autoscroll();
+            self.active_page = page;
+            if page == AppPage::Catalog {
+                self.recompute_catalog(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn open_mod_from_catalog(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.stop_autoscroll();
+        self.active_page = AppPage::Mods;
+        self.select_mod(slug, cx);
+    }
+
+    pub fn recompute_catalog(&mut self, cx: &App) {
+        self.catalog_symbols = collect_deduplicated_symbols(&self.active_cache().mods);
+        self.catalog_summary = CatalogSummary::compute(&self.catalog_symbols);
+        self.recompute_catalog_filtered(cx);
+    }
+
+    pub fn recompute_catalog_filtered(&mut self, cx: &App) {
+        let query = self
+            .catalog_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+
+        let mut indices: Vec<usize> = self
+            .catalog_symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, sym)| {
+                let status_ok = match self.catalog_status_filter {
+                    CatalogStatusFilter::All => true,
+                    CatalogStatusFilter::Direct => sym.status == CatalogStatus::Direct,
+                    CatalogStatusFilter::Partial => sym.status == CatalogStatus::Partial,
+                    CatalogStatusFilter::Missing => sym.status == CatalogStatus::Missing,
+                    CatalogStatusFilter::Unknown => sym.status == CatalogStatus::Unknown,
+                };
+                if !status_ok {
+                    return false;
+                }
+
+                let kind_ok = match self.catalog_kind_filter {
+                    CatalogKindFilter::All => true,
+                    CatalogKindFilter::Class => sym.kind == SymbolKind::Class,
+                    CatalogKindFilter::Mixin => sym.kind == SymbolKind::Mixin,
+                };
+                if !kind_ok {
+                    return false;
+                }
+
+                if query.is_empty() {
+                    return true;
+                }
+
+                sym.symbol.to_ascii_lowercase().contains(&query)
+                    || sym.shown.to_ascii_lowercase().contains(&query)
+                    || sym.notes.to_ascii_lowercase().contains(&query)
+                    || sym
+                        .members
+                        .iter()
+                        .any(|m| m.to_ascii_lowercase().contains(&query))
+                    || sym.mods.iter().any(|(slug, name)| {
+                        slug.to_ascii_lowercase().contains(&query)
+                            || name.to_ascii_lowercase().contains(&query)
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        indices.sort_by(|&a_idx, &b_idx| {
+            let a = &self.catalog_symbols[a_idx];
+            let b = &self.catalog_symbols[b_idx];
+            let ord = match self.catalog_sort_by {
+                CatalogSortBy::ModCount => a
+                    .mods
+                    .len()
+                    .cmp(&b.mods.len())
+                    .then_with(|| b.symbol.to_ascii_lowercase().cmp(&a.symbol.to_ascii_lowercase())),
+                CatalogSortBy::Name => a
+                    .symbol
+                    .to_ascii_lowercase()
+                    .cmp(&b.symbol.to_ascii_lowercase()),
+                CatalogSortBy::Status => a
+                    .status
+                    .sort_rank()
+                    .cmp(&b.status.sort_rank())
+                    .then_with(|| a.symbol.to_ascii_lowercase().cmp(&b.symbol.to_ascii_lowercase())),
+            };
+            if self.catalog_sort_desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+
+        self.catalog_filtered = indices;
+    }
+
+    /// Start middle-button auto-scroll on `handle` at `origin`, or cancel if already active.
+    pub fn start_or_toggle_autoscroll(
+        &mut self,
+        handle: ScrollHandle,
+        origin: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auto_scroll.is_some() {
+            self.auto_scroll = None;
+            cx.notify();
+            return;
+        }
+        self.auto_scroll = Some(AutoScrollState {
+            handle,
+            origin,
+            cursor: origin,
+            dragged_while_down: false,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let Some(state) = &app.auto_scroll else {
+                            return false;
+                        };
+                        let dx_px: f32 = (state.cursor.x - state.origin.x).into();
+                        let dy_px: f32 = (state.cursor.y - state.origin.y).into();
+                        let step_x = compute_autoscroll_step(dx_px);
+                        let step_y = compute_autoscroll_step(dy_px);
+                        if step_x != 0.0 || step_y != 0.0 {
+                            let cur = state.handle.offset();
+                            let max = state.handle.max_offset();
+                            let new_x = if max.x > px(0.0) {
+                                (cur.x - px(step_x)).clamp(-max.x, px(0.0))
+                            } else {
+                                cur.x
+                            };
+                            let new_y = if max.y > px(0.0) {
+                                (cur.y - px(step_y)).clamp(-max.y, px(0.0))
+                            } else {
+                                cur.y
+                            };
+                            let next = point(new_x, new_y);
+                            if next != cur {
+                                state.handle.set_offset(next);
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn stop_autoscroll(&mut self) {
+        self.auto_scroll = None;
+    }
+
+    fn render_autoscroll_indicator(&self) -> Option<impl IntoElement> {
+        let state = self.auto_scroll.as_ref()?;
+        let size = px(28.0);
+        let half = px(14.0);
+        Some(
+            div()
+                .absolute()
+                .left(state.origin.x - half)
+                .top(state.origin.y - half)
+                .w(size)
+                .h(size)
+                .rounded_full()
+                .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                .border_2()
+                .border_color(color(ColorRole::PRIMARY))
+                .shadow_md()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(rem(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color(ColorRole::PRIMARY))
+                        .child("⇅"),
+                ),
+        )
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -548,6 +872,7 @@ impl ModScanApp {
         self.accordion = DetailAccordionState::default();
         self.recompute_diffs();
         self.recompute_filtered(cx);
+        self.recompute_catalog(cx);
         self.snackbar = Some(SnackbarNotice {
             message: format!("Removed {mod_name}."),
             retry_update: false,
@@ -605,6 +930,8 @@ impl ModScanApp {
         self.selected_slug = None;
         self.filtered_indices.clear();
         self.diff_slugs.clear();
+        self.selected_catalog_key = None;
+        self.recompute_catalog(cx);
         self.api_status_filter = ApiStatusFilter::All;
         self.accordion = DetailAccordionState::default();
         self.snackbar = Some(SnackbarNotice {
@@ -712,6 +1039,7 @@ impl ModScanApp {
         }
         self.recompute_diffs();
         self.recompute_filtered(cx);
+        self.recompute_catalog(cx);
 
         let file_label = path
             .file_name()
@@ -820,6 +1148,7 @@ impl ModScanApp {
                                     app.cancel_flag = None;
                                     app.recompute_diffs();
                                     app.recompute_filtered(cx);
+                                    app.recompute_catalog(cx);
                                     app.snackbar = Some(SnackbarNotice {
                                         message: format!(
                                             "Hopper updated to {} ({} mappings) — {} Horizon / {} Sunrise mods changed",
@@ -936,6 +1265,14 @@ impl ModScanApp {
             cx.notify();
         }));
 
+        let page_switch = ConnectedButtonGroup::new("page-segmented", "Page")
+            .segmented()
+            .options([("mods", "Mods"), ("catalog", "APIs & Mixins")])
+            .selected(self.active_page.id())
+            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
+                this.set_page(AppPage::from_id(val.as_ref()), cx);
+            }));
+
         let target_switch = ConnectedButtonGroup::new("target-segmented", "Target engine")
             .segmented()
             .options([("horizon", "Horizon"), ("sunrise", "Sunrise")])
@@ -998,7 +1335,9 @@ impl ModScanApp {
             .flex()
             .items_center()
             .gap(rem(10.0))
-            .child(filters_toggle_btn)
+            .when(self.active_page == AppPage::Mods, |el| {
+                el.child(filters_toggle_btn)
+            })
             .child(
                 div()
                     .text_size(rem(18.0))
@@ -1033,6 +1372,7 @@ impl ModScanApp {
         TopAppBar::new("modscan-top-bar", TopAppBarVariant::Small)
             .container(ColorRole::SURFACE_CONTAINER)
             .title_content(title_row)
+            .action(page_switch)
             .action(target_switch)
             .action(add_mod_btn)
             .action(update_btn)
@@ -1092,6 +1432,7 @@ impl Render for ModScanApp {
         let shown_mods = self.filtered_indices.len();
 
         // Column 1: Dedicated Overview & Filters sidebar (collapsible)
+        let filters_scroll = self.filters_scroll.clone();
         let filters_sidebar = if self.show_filters {
             Some(
                 div()
@@ -1100,6 +1441,18 @@ impl Render for ModScanApp {
                     .h_full()
                     .flex_shrink_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.filters_scroll)
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.start_or_toggle_autoscroll(
+                                filters_scroll.clone(),
+                                event.position,
+                                cx,
+                            );
+                        }),
+                    )
                     .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
                     .border_r_1()
                     .border_color(color(ColorRole::OUTLINE_VARIANT))
@@ -1174,14 +1527,18 @@ impl Render for ModScanApp {
             .pane(PaneRole::Secondary, "Mod compatibility list", list_pane)
             .pane(PaneRole::Primary, "Mod API detail", detail_pane);
 
-        let main_workspace = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .overflow_hidden()
-            .children(filters_sidebar)
-            .child(div().flex_1().min_w_0().h_full().child(scaffold));
+        let main_workspace = match self.active_page {
+            AppPage::Mods => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .overflow_hidden()
+                .children(filters_sidebar)
+                .child(div().flex_1().min_w_0().h_full().child(scaffold))
+                .into_any_element(),
+            AppPage::Catalog => self.render_catalog_page(cx).into_any_element(),
+        };
 
         let dismiss_view = cx.entity();
         let snackbar_el = self.snackbar.as_ref().map(|notice| {
@@ -1206,6 +1563,8 @@ impl Render for ModScanApp {
             bar
         });
 
+        let autoscroll_indicator = self.render_autoscroll_indicator();
+
         div()
             .relative()
             .size_full()
@@ -1213,12 +1572,69 @@ impl Render for ModScanApp {
             .flex_col()
             .bg(color(ColorRole::SURFACE))
             .text_color(color(ColorRole::ON_SURFACE))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                if let Some(state) = &mut this.auto_scroll {
+                    state.cursor = event.position;
+                    if event.pressed_button == Some(MouseButton::Middle) {
+                        let dx: f32 = (event.position.x - state.origin.x).into();
+                        let dy: f32 = (event.position.y - state.origin.y).into();
+                        if dx.abs() > AUTOSCROLL_DEADZONE_PX || dy.abs() > AUTOSCROLL_DEADZONE_PX {
+                            state.dragged_while_down = true;
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _event: &MouseUpEvent, _, cx| {
+                    if this
+                        .auto_scroll
+                        .as_ref()
+                        .is_some_and(|s| s.dragged_while_down)
+                    {
+                        this.stop_autoscroll();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, _, cx| {
+                    if this.auto_scroll.is_some() {
+                        this.stop_autoscroll();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event: &MouseDownEvent, _, cx| {
+                    if this.auto_scroll.is_some() {
+                        this.stop_autoscroll();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(|this, _event: &ScrollEvent, _, cx| {
+                if this.auto_scroll.is_some() {
+                    this.stop_autoscroll();
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.auto_scroll.is_some() && event.keystroke.key.eq_ignore_ascii_case("escape")
+                {
+                    this.stop_autoscroll();
+                    cx.notify();
+                }
+            }))
             .child(self.render_top_bar(cx))
             .child(self.render_update_progress_bar(window, cx))
             .child(main_workspace)
             .child(self.render_add_mod_dialog(cx))
             .child(self.render_delete_all_dialog(cx))
             .children(snackbar_el)
+            .children(autoscroll_indicator)
     }
 }
 
@@ -1265,5 +1681,21 @@ pub fn status_roles(status: MappingStatus) -> (ColorRole, ColorRole) {
             ColorRole::ON_SECONDARY_CONTAINER,
         ),
         MappingStatus::Missing => (ColorRole::ERROR_CONTAINER, ColorRole::ON_ERROR_CONTAINER),
+    }
+}
+
+/// Semantic Material 3 `(container, on_container)` roles for a [`CatalogStatus`].
+pub fn catalog_status_roles(status: CatalogStatus) -> (ColorRole, ColorRole) {
+    match status {
+        CatalogStatus::Direct => (ColorRole::PRIMARY_CONTAINER, ColorRole::ON_PRIMARY_CONTAINER),
+        CatalogStatus::Partial => (
+            ColorRole::SECONDARY_CONTAINER,
+            ColorRole::ON_SECONDARY_CONTAINER,
+        ),
+        CatalogStatus::Missing => (ColorRole::ERROR_CONTAINER, ColorRole::ON_ERROR_CONTAINER),
+        CatalogStatus::Unknown => (
+            ColorRole::SURFACE_CONTAINER_HIGH,
+            ColorRole::ON_SURFACE_VARIANT,
+        ),
     }
 }
