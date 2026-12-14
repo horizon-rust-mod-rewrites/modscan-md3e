@@ -287,6 +287,29 @@ impl ModScanApp {
                                 } else {
                                     format!("Unknown APIs & Mixins ({unknown_total})")
                                 })
+                            })
+                            .child({
+                                let export_slug = record.manifest.slug.clone();
+                                let busy = self.exporting_unknowns;
+                                material_button(
+                                    "detail-export-mod-unknowns-btn",
+                                    ButtonVariant::Outlined,
+                                )
+                                .button_size(ButtonSize::ExtraSmall)
+                                .icon(sym_icon("data_object"))
+                                .disabled(busy || unknown_total == 0)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.browse_and_export_mod_unknowns_json(
+                                        &export_slug,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(if busy {
+                                    "Exporting..."
+                                } else {
+                                    "Export Unknowns JSON"
+                                })
                             }),
                     ),
             )

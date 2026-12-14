@@ -21,7 +21,7 @@ use gpui_kit_material::color::themes::{Contrast, ThemeId, ThemeMode};
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::{prelude::*, theme};
 use modscan_md3e::custom_mod::clear_user_mods;
-use modscan_md3e::export::{export_summary_csv, export_unknowns_json};
+use modscan_md3e::export::{export_mod_unknowns_json, export_summary_csv, export_unknowns_json};
 use modscan_md3e::manifest::load_manifest_from_path;
 use modscan_md3e::model::{
     AUTOSCROLL_DEADZONE_PX, AggregateStats, CatalogStatus, CatalogSummary, CatalogSymbolKey,
@@ -220,6 +220,9 @@ pub struct UpdateBannerState {
     pub fraction: Option<f32>,
 }
 
+const SNACKBAR_DEFAULT_DURATION: Duration = Duration::from_secs(5);
+const SNACKBAR_ACTION_DURATION: Duration = Duration::from_secs(8);
+
 #[derive(Clone, Debug)]
 pub struct SnackbarNotice {
     pub message: String,
@@ -270,6 +273,7 @@ pub struct ModScanApp {
     pub export_limit_slider: Entity<SliderState>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub snackbar: Option<SnackbarNotice>,
+    pub snackbar_generation: u64,
 
     pub active_page: AppPage,
     pub catalog_search_input: Entity<InputState>,
@@ -427,6 +431,7 @@ impl ModScanApp {
             export_limit_slider,
             cancel_flag: None,
             snackbar: None,
+            snackbar_generation: 0,
             active_page: AppPage::Mods,
             catalog_search_input,
             catalog_status_filter: CatalogStatusFilter::All,
@@ -889,11 +894,11 @@ impl ModScanApp {
         }
 
         if let Err(err) = save_user_manifest_atomic(&self.paths.user_manifest_path(), &self.manifest) {
-            self.snackbar = Some(SnackbarNotice {
-                message: format!("Failed to save manifest after deleting {mod_name}: {err:#}"),
-                retry_update: false,
-            });
-            cx.notify();
+            self.show_snackbar(
+                format!("Failed to save manifest after deleting {mod_name}: {err:#}"),
+                false,
+                cx,
+            );
             return;
         }
 
@@ -919,11 +924,7 @@ impl ModScanApp {
         self.recompute_diffs();
         self.recompute_filtered(cx);
         self.recompute_catalog(cx);
-        self.snackbar = Some(SnackbarNotice {
-            message: format!("Removed {mod_name}."),
-            retry_update: false,
-        });
-        cx.notify();
+        self.show_snackbar(format!("Removed {mod_name}."), false, cx);
     }
 
     pub fn request_delete_all(&mut self, cx: &mut Context<Self>) {
@@ -953,11 +954,7 @@ impl ModScanApp {
         }
 
         if let Err(err) = clear_user_mods(&self.paths) {
-            self.snackbar = Some(SnackbarNotice {
-                message: format!("Failed to clear mods: {err:#}"),
-                retry_update: false,
-            });
-            cx.notify();
+            self.show_snackbar(format!("Failed to clear mods: {err:#}"), false, cx);
             return;
         }
 
@@ -980,14 +977,14 @@ impl ModScanApp {
         self.recompute_catalog(cx);
         self.api_status_filter = ApiStatusFilter::All;
         self.accordion = DetailAccordionState::default();
-        self.snackbar = Some(SnackbarNotice {
-            message: format!(
+        self.show_snackbar(
+            format!(
                 "Removed all {removed} {}.",
                 if removed == 1 { "mod" } else { "mods" }
             ),
-            retry_update: false,
-        });
-        cx.notify();
+            false,
+            cx,
+        );
     }
 
     fn render_delete_all_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1039,11 +1036,7 @@ impl ModScanApp {
                 let _ = cx.update(|_, cx| {
                     let _ = this.update(cx, |app, cx| {
                         if let Err(err) = app.import_manifest_file(&path, cx) {
-                            app.snackbar = Some(SnackbarNotice {
-                                message: format!("Import failed: {err:#}"),
-                                retry_update: false,
-                            });
-                            cx.notify();
+                            app.show_snackbar(format!("Import failed: {err:#}"), false, cx);
                         }
                     });
                 });
@@ -1091,17 +1084,16 @@ impl ModScanApp {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("manifest");
-        self.snackbar = Some(SnackbarNotice {
-            message: format!(
+        self.show_snackbar(
+            format!(
                 "Imported {imported_count} mods from {file_label} — starting Hopper scan..."
             ),
-            retry_update: false,
-        });
+            false,
+            cx,
+        );
 
         if self.updating.is_none() {
             self.start_update_hopper(cx);
-        } else {
-            cx.notify();
         }
         Ok(imported_count)
     }
@@ -1116,7 +1108,7 @@ impl ModScanApp {
             label: "Starting Hopper update...".into(),
             fraction: None,
         });
-        self.snackbar = None;
+        self.dismiss_snackbar(cx);
 
         let (tx, rx) = mpsc::channel::<UpdateProgress>();
         let paths = self.paths.clone();
@@ -1195,37 +1187,37 @@ impl ModScanApp {
                                     app.recompute_diffs();
                                     app.recompute_filtered(cx);
                                     app.recompute_catalog(cx);
-                                    app.snackbar = Some(SnackbarNotice {
-                                        message: format!(
+                                    app.show_snackbar(
+                                        format!(
                                             "Hopper updated to {} ({} mappings) — {} Horizon / {} Sunrise mods changed",
                                             diff.commit_sha,
                                             diff.total_mappings,
                                             diff.horizon_changed,
                                             diff.sunrise_changed
                                         ),
-                                        retry_update: false,
-                                    });
+                                        false,
+                                        cx,
+                                    );
                                     finished = true;
                                 }
                                 UpdateProgress::Cancelled => {
                                     app.updating = None;
                                     app.cancel_flag = None;
-                                    app.snackbar = Some(SnackbarNotice {
-                                        message: "Hopper update cancelled. Cached data preserved."
-                                            .into(),
-                                        retry_update: true,
-                                    });
+                                    app.show_snackbar(
+                                        "Hopper update cancelled. Cached data preserved.",
+                                        true,
+                                        cx,
+                                    );
                                     finished = true;
                                 }
                                 UpdateProgress::Failed(err) => {
                                     app.updating = None;
                                     app.cancel_flag = None;
-                                    app.snackbar = Some(SnackbarNotice {
-                                        message: format!(
-                                            "Update failed (cached data intact): {err}"
-                                        ),
-                                        retry_update: true,
-                                    });
+                                    app.show_snackbar(
+                                        format!("Update failed (cached data intact): {err}"),
+                                        true,
+                                        cx,
+                                    );
                                     finished = true;
                                 }
                             }
@@ -1263,22 +1255,68 @@ impl ModScanApp {
             .join(format!("modscan-{}-{ts}.csv", target.id()));
         match export_summary_csv(&out_path, target, &self.active_cache().mods) {
             Ok(count) => {
-                self.snackbar = Some(SnackbarNotice {
-                    message: format!(
+                self.show_snackbar(
+                    format!(
                         "Exported {count} {} mods to {}",
                         target.label(),
                         out_path.display()
                     ),
-                    retry_update: false,
-                });
+                    false,
+                    cx,
+                );
             }
             Err(err) => {
-                self.snackbar = Some(SnackbarNotice {
-                    message: format!("CSV export failed: {err:#}"),
-                    retry_update: false,
-                });
+                self.show_snackbar(format!("CSV export failed: {err:#}"), false, cx);
             }
         }
+    }
+
+    pub fn show_snackbar(
+        &mut self,
+        message: impl Into<String>,
+        retry_update: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let duration = if retry_update {
+            SNACKBAR_ACTION_DURATION
+        } else {
+            SNACKBAR_DEFAULT_DURATION
+        };
+        self.show_snackbar_with_duration(message, retry_update, Some(duration), cx);
+    }
+
+    pub fn show_snackbar_with_duration(
+        &mut self,
+        message: impl Into<String>,
+        retry_update: bool,
+        duration: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        self.snackbar_generation = self.snackbar_generation.wrapping_add(1);
+        let generation = self.snackbar_generation;
+        self.snackbar = Some(SnackbarNotice {
+            message: message.into(),
+            retry_update,
+        });
+        cx.notify();
+
+        if let Some(delay) = duration {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.snackbar_generation == generation {
+                        app.snackbar = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn dismiss_snackbar(&mut self, cx: &mut Context<Self>) {
+        self.snackbar_generation = self.snackbar_generation.wrapping_add(1);
+        self.snackbar = None;
         cx.notify();
     }
 
@@ -1321,13 +1359,12 @@ impl ModScanApp {
                             Some(n) => format!("top {n} unknowns"),
                             None => "all unknowns".to_string(),
                         };
-                        app.snackbar = Some(SnackbarNotice {
-                            message: format!(
-                                "Inspecting cached JARs and exporting {limit_note} JSON..."
-                            ),
-                            retry_update: false,
-                        });
-                        cx.notify();
+                        app.show_snackbar_with_duration(
+                            format!("Inspecting cached JARs and exporting {limit_note} JSON..."),
+                            false,
+                            None,
+                            cx,
+                        );
                         (app.active_cache().clone(), app.paths.clone())
                     })
                     .ok()
@@ -1350,7 +1387,7 @@ impl ModScanApp {
             let _ = cx.update(|_, cx| {
                 let _ = this.update(cx, |app, cx| {
                     app.exporting_unknowns = false;
-                    app.snackbar = Some(match result {
+                    let msg = match result {
                         Ok(summary) => {
                             let scope = if summary.total_unknown_symbols
                                 < summary.total_unknown_symbols_available
@@ -1363,25 +1400,139 @@ impl ModScanApp {
                             } else {
                                 summary.total_unknown_symbols.to_string()
                             };
-                            SnackbarNotice {
-                                message: format!(
-                                    "Exported {} unknowns ({} classes, {} mixins; {}/{} JARs inspected) to {}",
-                                    scope,
-                                    summary.unknown_classes,
-                                    summary.unknown_mixins,
-                                    summary.jars_inspected,
-                                    summary.scanned_mods_with_unknowns,
-                                    out_path.display()
-                                ),
-                                retry_update: false,
-                            }
+                            format!(
+                                "Exported {} unknowns ({} classes, {} mixins; {}/{} JARs inspected) to {}",
+                                scope,
+                                summary.unknown_classes,
+                                summary.unknown_mixins,
+                                summary.jars_inspected,
+                                summary.scanned_mods_with_unknowns,
+                                out_path.display()
+                            )
                         }
-                        Err(err) => SnackbarNotice {
-                            message: format!("Unknowns JSON export failed: {err:#}"),
-                            retry_update: false,
-                        },
-                    });
-                    cx.notify();
+                        Err(err) => format!("Unknowns JSON export failed: {err:#}"),
+                    };
+                    app.show_snackbar(msg, false, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Open a native Save File dialog and export the unknowns JSON report for a single mod,
+    /// enriched with bytecode reference context from its cached JAR.
+    pub fn browse_and_export_mod_unknowns_json(
+        &mut self,
+        slug: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exporting_unknowns {
+            return;
+        }
+        let Some(record) = self
+            .active_cache()
+            .mods
+            .iter()
+            .find(|m| m.manifest.slug == slug || m.mod_id == slug)
+            .cloned()
+        else {
+            return;
+        };
+
+        let mod_name = if record.name.is_empty() {
+            slug.to_string()
+        } else {
+            record.name.clone()
+        };
+        if record.unknown_total() == 0 {
+            self.show_snackbar(
+                format!("No unknown classes or mixins to export for {mod_name}."),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        let default_dir = self.paths.exports_dir();
+        let _ = std::fs::create_dir_all(&default_dir);
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let safe_slug: String = slug
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let safe_slug = if safe_slug.trim_matches('-').is_empty() {
+            "mod".to_string()
+        } else {
+            safe_slug
+        };
+        let suggested = format!("hopper-unknowns-{safe_slug}-{ts}.json");
+
+        let picked = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = picked.await else {
+                return;
+            };
+
+            let maybe_inputs = cx
+                .update(|_, cx| {
+                    this.update(cx, |app, cx| {
+                        app.exporting_unknowns = true;
+                        app.show_snackbar_with_duration(
+                            format!(
+                                "Inspecting cached JAR and exporting unknowns JSON for {mod_name}..."
+                            ),
+                            false,
+                            None,
+                            cx,
+                        );
+                        (app.active_cache().clone(), app.paths.clone())
+                    })
+                    .ok()
+                })
+                .ok()
+                .flatten();
+
+            let Some((cache, paths)) = maybe_inputs else {
+                return;
+            };
+
+            let path_for_task = out_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    export_mod_unknowns_json(&path_for_task, &cache, &record, &paths)
+                })
+                .await;
+
+            let _ = cx.update(|_, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.exporting_unknowns = false;
+                    let msg = match result {
+                        Ok(summary) => format!(
+                            "Exported {} unknowns for {} ({} classes, {} mixins; JAR {}) to {}",
+                            summary.total_unknown_symbols,
+                            mod_name,
+                            summary.unknown_classes,
+                            summary.unknown_mixins,
+                            if summary.jars_inspected > 0 {
+                                "inspected"
+                            } else {
+                                "not cached"
+                            },
+                            out_path.display()
+                        ),
+                        Err(err) => {
+                            format!("Unknowns JSON export for {mod_name} failed: {err:#}")
+                        }
+                    };
+                    app.show_snackbar(msg, false, cx);
                 });
             });
         })
@@ -1699,15 +1850,14 @@ impl Render for ModScanApp {
                 .open(true)
                 .on_dismiss(move |_, cx| {
                     dismiss_view.update(cx, |this, cx| {
-                        this.snackbar = None;
-                        cx.notify();
+                        this.dismiss_snackbar(cx);
                     });
                 });
             if notice.retry_update {
                 bar = bar.action(
                     "Retry",
                     cx.listener(|this, _, _, cx| {
-                        this.snackbar = None;
+                        this.dismiss_snackbar(cx);
                         this.start_update_hopper(cx);
                     }),
                 );

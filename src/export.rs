@@ -122,6 +122,8 @@ pub struct UnknownsExportSummary {
     pub jars_inspected: usize,
     pub jars_missing: usize,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scoped_mod: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub max_symbols: Option<usize>,
     pub total_unknown_classes_available: usize,
     pub total_unknown_mixins_available: usize,
@@ -483,9 +485,36 @@ pub fn build_unknowns_export(
     paths: &AppPaths,
     max_symbols: Option<usize>,
 ) -> UnknownsExport {
-    let all_mods_with_unknowns: Vec<&ModScanRecord> = cache
-        .mods
+    let all_mods: Vec<&ModScanRecord> = cache.mods.iter().collect();
+    build_unknowns_export_for_mods(cache, &all_mods, paths, max_symbols, None)
+}
+
+/// Build a single-mod [`UnknownsExport`] scoped to `record`, enriched with bytecode-level
+/// references from its locally cached JAR via `hopper_core::classfile`.
+pub fn build_mod_unknowns_export(
+    cache: &ScanCache,
+    record: &ModScanRecord,
+    paths: &AppPaths,
+) -> UnknownsExport {
+    build_unknowns_export_for_mods(
+        cache,
+        &[record],
+        paths,
+        None,
+        Some(effective_slug(record)),
+    )
+}
+
+fn build_unknowns_export_for_mods(
+    cache: &ScanCache,
+    mods_scope: &[&ModScanRecord],
+    paths: &AppPaths,
+    max_symbols: Option<usize>,
+    scoped_mod: Option<String>,
+) -> UnknownsExport {
+    let all_mods_with_unknowns: Vec<&ModScanRecord> = mods_scope
         .iter()
+        .copied()
         .filter(|m| !m.unknown.is_empty() || !m.unknown_mixins.is_empty())
         .collect();
 
@@ -862,10 +891,11 @@ pub fn build_unknowns_export(
 
     let unknown_class_members: usize = unknown_classes.iter().map(|c| c.members.len()).sum();
     let summary = UnknownsExportSummary {
-        total_mods_in_cache: cache.mods.len(),
+        total_mods_in_cache: mods_scope.len(),
         scanned_mods_with_unknowns: mods_with_unknowns.len(),
         jars_inspected,
         jars_missing,
+        scoped_mod,
         max_symbols,
         total_unknown_classes_available,
         total_unknown_mixins_available,
@@ -895,6 +925,25 @@ pub fn export_unknowns_json(
     paths: &AppPaths,
     max_symbols: Option<usize>,
 ) -> Result<UnknownsExportSummary> {
+    let export = build_unknowns_export(cache, paths, max_symbols);
+    write_unknowns_export_atomic(path, &export)
+}
+
+/// Serialize a single mod's unknowns report with cached JAR bytecode context to `path` atomically.
+pub fn export_mod_unknowns_json(
+    path: &Path,
+    cache: &ScanCache,
+    record: &ModScanRecord,
+    paths: &AppPaths,
+) -> Result<UnknownsExportSummary> {
+    let export = build_mod_unknowns_export(cache, record, paths);
+    write_unknowns_export_atomic(path, &export)
+}
+
+fn write_unknowns_export_atomic(
+    path: &Path,
+    export: &UnknownsExport,
+) -> Result<UnknownsExportSummary> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -902,11 +951,10 @@ pub fn export_unknowns_json(
             .with_context(|| format!("failed to create export dir {}", parent.display()))?;
     }
 
-    let export = build_unknowns_export(cache, paths, max_symbols);
     let summary = export.summary.clone();
 
     let payload =
-        serde_json::to_vec_pretty(&export).context("failed to serialize unknowns JSON export")?;
+        serde_json::to_vec_pretty(export).context("failed to serialize unknowns JSON export")?;
     let mut tmp_name = path
         .file_name()
         .map(|n| n.to_os_string())

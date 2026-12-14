@@ -1,6 +1,6 @@
 //! Material 3 Expressive modal dialog for adding custom mods via Modrinth, Direct URL, Local JARs, or CSV/JSON manifest file.
 
-use super::{ModScanApp, SnackbarNotice, sym_icon};
+use super::{ModScanApp, sym_icon};
 use gpui::{
     Context, Entity, IntoElement, PathPromptOptions, SharedString, Styled, Window, div, prelude::*,
 };
@@ -433,11 +433,7 @@ impl ModScanApp {
                             } else {
                                 format!("Added & scanned {count} local JARs")
                             };
-                            app.snackbar = Some(SnackbarNotice {
-                                message,
-                                retry_update: false,
-                            });
-                            cx.notify();
+                            app.show_snackbar(message, false, cx);
                         });
                         break;
                     }

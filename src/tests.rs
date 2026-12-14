@@ -1171,3 +1171,65 @@ fn export_unknowns_json_respects_max_symbols_limit_and_ranks_globally() {
     assert_eq!(generous.unknown_classes.len(), 3);
     assert_eq!(generous.unknown_mixins.len(), 2);
 }
+
+#[test]
+fn export_mod_unknowns_json_scopes_to_single_mod_and_sets_scoped_mod() {
+    use crate::export::{UnknownsExport, export_mod_unknowns_json};
+    use crate::storage::AppPaths;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(tmp.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure dirs");
+
+    let mut m1 = sample_manifest();
+    m1.slug = "alpha-mod".into();
+    m1.title = "Alpha Mod".into();
+    let mut rec1 = ModScanRecord::pending(m1, TargetKind::Horizon);
+    rec1.verdict = ModVerdict::Partial;
+    rec1.unknown = vec![UnknownClass {
+        class: "net.minecraft.AlphaOnly".into(),
+        members: vec!["run".into()],
+    }];
+    rec1.unknown_mixins = vec!["net.minecraft.AlphaMixin#hook".into()];
+
+    let mut m2 = sample_manifest();
+    m2.slug = "beta-mod".into();
+    m2.title = "Beta Mod".into();
+    let mut rec2 = ModScanRecord::pending(m2, TargetKind::Horizon);
+    rec2.verdict = ModVerdict::Partial;
+    rec2.unknown = vec![UnknownClass {
+        class: "net.minecraft.BetaOnly".into(),
+        members: vec!["tick".into()],
+    }];
+    rec2.unknown_mixins = vec!["net.minecraft.BetaMixin#render".into()];
+
+    let cache = ScanCache {
+        schema_version: ScanCache::SCHEMA_VERSION,
+        target: TargetKind::Horizon,
+        hopper_commit: "abc1234".into(),
+        hopper_commit_date: "2026-12-14".into(),
+        library_entry_count: 512,
+        updated_at: Utc::now(),
+        mods: vec![rec1.clone(), rec2],
+    };
+
+    let out_file = tmp.path().join("alpha-unknowns.json");
+    let summary = export_mod_unknowns_json(&out_file, &cache, &rec1, &paths)
+        .expect("export single mod json");
+
+    assert_eq!(summary.scoped_mod.as_deref(), Some("alpha-mod"));
+    assert_eq!(summary.total_mods_in_cache, 1);
+    assert_eq!(summary.scanned_mods_with_unknowns, 1);
+    assert_eq!(summary.unknown_classes, 1);
+    assert_eq!(summary.unknown_mixins, 1);
+    assert_eq!(summary.total_unknown_symbols, 2);
+
+    let parsed: UnknownsExport =
+        serde_json::from_str(&std::fs::read_to_string(&out_file).expect("read json"))
+            .expect("parse json");
+    assert_eq!(parsed.summary.scoped_mod.as_deref(), Some("alpha-mod"));
+    assert_eq!(parsed.unknown_classes.len(), 1);
+    assert_eq!(parsed.unknown_classes[0].class, "net.minecraft.AlphaOnly");
+    assert_eq!(parsed.unknown_mixins.len(), 1);
+    assert_eq!(parsed.unknown_mixins[0].target, "net.minecraft.AlphaMixin#hook");
+}
