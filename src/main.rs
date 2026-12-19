@@ -11,7 +11,22 @@ use gpui_kit_material::theme;
 use modscan_md3e::storage::{AppPaths, load_user_manifest};
 use ui::ModScanApp;
 
+#[cfg(target_os = "windows")]
+#[allow(non_upper_case_globals)]
+#[used]
+#[unsafe(no_mangle)]
+pub static NvOptimusEnablement: u32 = 0;
+
+#[cfg(target_os = "windows")]
+#[allow(non_upper_case_globals)]
+#[used]
+#[unsafe(no_mangle)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 0;
+
 fn main() {
+    modscan_md3e::gpu::configure_integrated_gpu_default();
+    modscan_md3e::app_updater::cleanup_stale_update_artifacts();
+
     let paths = AppPaths::default_app_data();
     let _ = paths.ensure_dirs();
     let manifest = load_user_manifest(&paths.user_manifest_path()).unwrap_or_default();
