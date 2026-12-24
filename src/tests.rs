@@ -56,6 +56,7 @@ fn sample_library() -> Library {
                     status: Status::Missing,
                     notes: "Horizon has no toast API yet.".into(),
                     since_api: "0.1".into(),
+                    minor: false,
                     seen_in: vec![],
                 },
                 sunrise: Some(Sunrise {
@@ -86,6 +87,7 @@ fn sample_library() -> Library {
                     status: Status::Direct,
                     notes: "Implement on #[mod_api::horizon_mod] in Horizon.".into(),
                     since_api: "0.1".into(),
+                    minor: false,
                     seen_in: vec![],
                 },
                 sunrise: None,
@@ -144,6 +146,7 @@ fn horizon_vs_sunrise_evaluation_and_diff_detection() {
         classes: 12,
         mixins: 2,
         bundled: vec!["nested.jar".into()],
+        bundled_read: vec![],
         obfuscated: false,
         mapped: vec![
             hopper_core::Mapped {
@@ -151,6 +154,7 @@ fn horizon_vs_sunrise_evaluation_and_diff_detection() {
                 fabric: "net.minecraft.client.gui.components.toasts.ToastManager#addToast".into(),
                 horizon: "no Horizon API yet".into(),
                 status: Status::Missing,
+                minor: false,
                 notes: "Horizon has no toast API yet.".into(),
                 via: "call",
             },
@@ -159,6 +163,7 @@ fn horizon_vs_sunrise_evaluation_and_diff_detection() {
                 fabric: "net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents#END_CLIENT_TICK".into(),
                 horizon: "hook client_tick_post".into(),
                 status: Status::Direct,
+                minor: false,
                 notes: "Implement on #[mod_api::horizon_mod] in Horizon.".into(),
                 via: "call",
             },
@@ -166,6 +171,7 @@ fn horizon_vs_sunrise_evaluation_and_diff_detection() {
         unknown: vec![],
         unknown_mixins: vec![],
         compat_mixins: vec!["com.terraformersmc.modmenu.ModMenu#init".into()],
+        requires: vec![],
     };
 
     let sha1 = Sha1Integrity {
@@ -1233,3 +1239,554 @@ fn export_mod_unknowns_json_scopes_to_single_mod_and_sets_scoped_mod() {
     assert_eq!(parsed.unknown_mixins.len(), 1);
     assert_eq!(parsed.unknown_mixins[0].target, "net.minecraft.AlphaMixin#hook");
 }
+
+#[test]
+fn gpu_select_linux_igpu_hybrid_intel_nvidia() {
+    use crate::gpu::{
+        DrmGpuCard, PCI_CLASS_3D, PCI_CLASS_VGA, PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA,
+        select_linux_igpu,
+    };
+
+    let cards = vec![
+        DrmGpuCard {
+            card_name: "card0".into(),
+            vendor_id: PCI_VENDOR_INTEL,
+            device_id: 0x9a49,
+            pci_class: PCI_CLASS_VGA,
+            boot_vga: true,
+        },
+        DrmGpuCard {
+            card_name: "card1".into(),
+            vendor_id: PCI_VENDOR_NVIDIA,
+            device_id: 0x25a0,
+            pci_class: PCI_CLASS_3D,
+            boot_vga: false,
+        },
+    ];
+
+    let plan = select_linux_igpu(&cards).expect("should pick Intel iGPU");
+    assert_eq!(plan.igpu_vendor_id, PCI_VENDOR_INTEL);
+    assert_eq!(plan.igpu_device_id, 0x9a49);
+    assert_eq!(plan.zed_device_id, "0x9a49");
+    assert_eq!(plan.mesa_vk_device_select, "8086:9a49!");
+    assert!(plan.disable_nvidia_vulkan);
+    assert!(plan.filter_nvidia_egl);
+}
+
+#[test]
+fn gpu_select_linux_igpu_hybrid_amd_dual_gpu() {
+    use crate::gpu::{DrmGpuCard, PCI_CLASS_VGA, PCI_VENDOR_AMD, select_linux_igpu};
+
+    let cards = vec![
+        DrmGpuCard {
+            card_name: "card0".into(),
+            vendor_id: PCI_VENDOR_AMD,
+            device_id: 0x1681,
+            pci_class: PCI_CLASS_VGA,
+            boot_vga: true,
+        },
+        DrmGpuCard {
+            card_name: "card1".into(),
+            vendor_id: PCI_VENDOR_AMD,
+            device_id: 0x73df,
+            pci_class: PCI_CLASS_VGA,
+            boot_vga: false,
+        },
+    ];
+
+    let plan = select_linux_igpu(&cards).expect("should pick boot VGA AMD iGPU");
+    assert_eq!(plan.igpu_vendor_id, PCI_VENDOR_AMD);
+    assert_eq!(plan.igpu_device_id, 0x1681);
+    assert_eq!(plan.zed_device_id, "0x1681");
+    assert_eq!(plan.mesa_vk_device_select, "1002:1681!");
+    assert!(!plan.disable_nvidia_vulkan);
+    assert!(!plan.filter_nvidia_egl);
+}
+
+#[test]
+fn gpu_select_linux_igpu_skips_nvidia_primary_and_single_gpu() {
+    use crate::gpu::{
+        DrmGpuCard, PCI_CLASS_VGA, PCI_VENDOR_AMD, PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA,
+        select_linux_igpu,
+    };
+
+    // Desktop where NVIDIA drives the primary monitor (`boot_vga = 1`)
+    let nvidia_primary = vec![
+        DrmGpuCard {
+            card_name: "card0".into(),
+            vendor_id: PCI_VENDOR_AMD,
+            device_id: 0x164e,
+            pci_class: PCI_CLASS_VGA,
+            boot_vga: false,
+        },
+        DrmGpuCard {
+            card_name: "card1".into(),
+            vendor_id: PCI_VENDOR_NVIDIA,
+            device_id: 0x2684,
+            pci_class: PCI_CLASS_VGA,
+            boot_vga: true,
+        },
+    ];
+    assert!(select_linux_igpu(&nvidia_primary).is_none());
+
+    // Single-GPU hosts
+    let single_nvidia = vec![DrmGpuCard {
+        card_name: "card0".into(),
+        vendor_id: PCI_VENDOR_NVIDIA,
+        device_id: 0x2684,
+        pci_class: PCI_CLASS_VGA,
+        boot_vga: true,
+    }];
+    assert!(select_linux_igpu(&single_nvidia).is_none());
+
+    let single_intel = vec![DrmGpuCard {
+        card_name: "card0".into(),
+        vendor_id: PCI_VENDOR_INTEL,
+        device_id: 0x9a49,
+        pci_class: PCI_CLASS_VGA,
+        boot_vga: true,
+    }];
+    assert!(select_linux_igpu(&single_intel).is_none());
+}
+
+#[test]
+fn gpu_select_linux_igpu_fallback_without_boot_vga() {
+    use crate::gpu::{
+        DrmGpuCard, PCI_CLASS_3D, PCI_CLASS_VGA, PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA,
+        select_linux_igpu,
+    };
+
+    let cards = vec![
+        DrmGpuCard {
+            card_name: "card0".into(),
+            vendor_id: PCI_VENDOR_INTEL,
+            device_id: 0x46a6,
+            pci_class: PCI_CLASS_VGA,
+            boot_vga: false,
+        },
+        DrmGpuCard {
+            card_name: "card1".into(),
+            vendor_id: PCI_VENDOR_NVIDIA,
+            device_id: 0x28e0,
+            pci_class: PCI_CLASS_3D,
+            boot_vga: false,
+        },
+    ];
+
+    let plan = select_linux_igpu(&cards).expect("fallback should select Intel VGA");
+    assert_eq!(plan.igpu_vendor_id, PCI_VENDOR_INTEL);
+    assert_eq!(plan.igpu_device_id, 0x46a6);
+    assert!(plan.disable_nvidia_vulkan);
+    assert!(plan.filter_nvidia_egl);
+}
+
+#[test]
+fn gpu_read_drm_cards_and_filter_egl_vendors() {
+    use crate::gpu::{
+        PCI_CLASS_3D, PCI_CLASS_VGA, PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA,
+        filter_non_nvidia_egl_vendors, is_drm_card_dir_name, parse_sysfs_hex,
+        read_drm_cards_from_dir,
+    };
+    use std::path::PathBuf;
+
+    assert_eq!(parse_sysfs_hex("0x8086\n"), Some(0x8086));
+    assert_eq!(parse_sysfs_hex("0X10DE"), Some(0x10de));
+    assert_eq!(parse_sysfs_hex("030200"), Some(0x030200));
+    assert_eq!(parse_sysfs_hex(""), None);
+    assert!(is_drm_card_dir_name("card0"));
+    assert!(is_drm_card_dir_name("card12"));
+    assert!(!is_drm_card_dir_name("card0-eDP-1"));
+    assert!(!is_drm_card_dir_name("renderD128"));
+    assert!(!is_drm_card_dir_name("version"));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let c0 = tmp.path().join("card0/device");
+    std::fs::create_dir_all(&c0).unwrap();
+    std::fs::write(c0.join("vendor"), "0x8086\n").unwrap();
+    std::fs::write(c0.join("device"), "0x9a49\n").unwrap();
+    std::fs::write(c0.join("class"), "0x030000\n").unwrap();
+    std::fs::write(c0.join("boot_vga"), "1\n").unwrap();
+
+    let c1 = tmp.path().join("card1/device");
+    std::fs::create_dir_all(&c1).unwrap();
+    std::fs::write(c1.join("vendor"), "0x10de\n").unwrap();
+    std::fs::write(c1.join("device"), "0x25a0\n").unwrap();
+    std::fs::write(c1.join("class"), "0x030200\n").unwrap();
+    std::fs::write(c1.join("boot_vga"), "0\n").unwrap();
+
+    // Ignored entries matching real /sys/class/drm layout
+    std::fs::create_dir_all(tmp.path().join("card0-eDP-1")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("renderD128")).unwrap();
+    std::fs::write(tmp.path().join("version"), "drm 1.1.0\n").unwrap();
+
+    let cards = read_drm_cards_from_dir(tmp.path());
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].card_name, "card0");
+    assert_eq!(cards[0].vendor_id, PCI_VENDOR_INTEL);
+    assert_eq!(cards[0].device_id, 0x9a49);
+    assert_eq!(cards[0].pci_class, PCI_CLASS_VGA);
+    assert!(cards[0].boot_vga);
+    assert_eq!(cards[1].card_name, "card1");
+    assert_eq!(cards[1].vendor_id, PCI_VENDOR_NVIDIA);
+    assert_eq!(cards[1].device_id, 0x25a0);
+    assert_eq!(cards[1].pci_class, PCI_CLASS_3D);
+    assert!(!cards[1].boot_vga);
+
+    let with_nvidia = vec![
+        PathBuf::from("/usr/share/glvnd/egl_vendor.d/10_nvidia.json"),
+        PathBuf::from("/usr/share/glvnd/egl_vendor.d/50_mesa.json"),
+    ];
+    assert_eq!(
+        filter_non_nvidia_egl_vendors(&with_nvidia).as_deref(),
+        Some("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+    );
+
+    let mesa_only = vec![PathBuf::from("/usr/share/glvnd/egl_vendor.d/50_mesa.json")];
+    assert_eq!(filter_non_nvidia_egl_vendors(&mesa_only), None);
+}
+
+#[test]
+fn app_updater_parses_release_metadata_and_checksums() {
+    use crate::app_updater::{
+        GitHubRelease, GitHubReleaseAsset, parse_asset_digest_sha256,
+        parse_commit_sha_from_release_name, parse_sha256_for_asset, platform_target_for,
+        select_latest_release_for_target,
+    };
+    use chrono::DateTime;
+
+    assert_eq!(
+        parse_commit_sha_from_release_name("Nightly (abfc47171f98f5d776a2ba9b5b3e11b41f8f1942)")
+            .as_deref(),
+        Some("abfc47171f98f5d776a2ba9b5b3e11b41f8f1942")
+    );
+    assert_eq!(
+        parse_commit_sha_from_release_name("Build (ABFC471)").as_deref(),
+        Some("abfc471")
+    );
+    assert_eq!(parse_commit_sha_from_release_name("v0.2.0"), None);
+
+    let h1 = "8c1af89595862c5dab23299a9d04d0c31dd5a79cb9b65d0dfc6849a54486e385";
+    let h2 = "9522bc2e1de824b6c26f281f51458229c2420af60d4d3c3035b4a61a69821246";
+    assert_eq!(
+        parse_sha256_for_asset(
+            &format!("{h1}  modscan-md3e-linux-x86_64.tar.gz\n"),
+            "modscan-md3e-linux-x86_64.tar.gz"
+        )
+        .as_deref(),
+        Some(h1)
+    );
+    assert_eq!(
+        parse_sha256_for_asset(
+            &format!("{h2}  modscan-md3e-windows-x86_64.zip\r\n"),
+            "modscan-md3e-windows-x86_64.zip"
+        )
+        .as_deref(),
+        Some(h2)
+    );
+    let combined = format!(
+        "{h1} *modscan-md3e-linux-x86_64.tar.gz\n{h2}  modscan-md3e-windows-x86_64.zip\r\n"
+    );
+    assert_eq!(
+        parse_sha256_for_asset(&combined, "modscan-md3e-windows-x86_64.zip").as_deref(),
+        Some(h2)
+    );
+    assert_eq!(
+        parse_sha256_for_asset(h1, "modscan-md3e-linux-x86_64.tar.gz").as_deref(),
+        Some(h1)
+    );
+    assert_eq!(
+        parse_asset_digest_sha256(Some(&format!("sha256:{h1}"))).as_deref(),
+        Some(h1)
+    );
+
+    let target = platform_target_for("linux", "x86_64").expect("linux target");
+    let releases = vec![
+        GitHubRelease {
+            tag_name: "v0.1.0".into(),
+            name: "v0.1.0".into(),
+            body: String::new(),
+            draft: false,
+            prerelease: false,
+            html_url: "https://example.com/v0.1.0".into(),
+            published_at: DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
+                .ok()
+                .map(|d| d.to_utc()),
+            assets: vec![GitHubReleaseAsset {
+                name: target.archive_name.into(),
+                size: 100,
+                browser_download_url: "https://example.com/old.tar.gz".into(),
+                updated_at: DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
+                    .ok()
+                    .map(|d| d.to_utc()),
+                digest: None,
+            }],
+        },
+        GitHubRelease {
+            tag_name: "nightly".into(),
+            name: "Nightly (abfc47171f98f5d776a2ba9b5b3e11b41f8f1942)".into(),
+            body: String::new(),
+            draft: false,
+            prerelease: true,
+            html_url: "https://example.com/nightly".into(),
+            // Older published_at than v0.1.0, newer asset.updated_at
+            published_at: DateTime::parse_from_rfc3339("2026-12-09T13:07:50Z")
+                .ok()
+                .map(|d| d.to_utc()),
+            assets: vec![
+                GitHubReleaseAsset {
+                    name: target.archive_name.into(),
+                    size: 200,
+                    browser_download_url: "https://example.com/nightly.tar.gz".into(),
+                    updated_at: DateTime::parse_from_rfc3339("2026-12-14T17:13:13Z")
+                        .ok()
+                        .map(|d| d.to_utc()),
+                    digest: Some(format!("sha256:{h1}")),
+                },
+                GitHubReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    size: 99,
+                    browser_download_url: "https://example.com/SHA256SUMS.txt".into(),
+                    updated_at: None,
+                    digest: None,
+                },
+            ],
+        },
+        GitHubRelease {
+            tag_name: "draft-tag".into(),
+            name: "Draft (1111111111111111111111111111111111111111)".into(),
+            body: String::new(),
+            draft: true,
+            prerelease: false,
+            html_url: "https://example.com/draft".into(),
+            published_at: DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+                .ok()
+                .map(|d| d.to_utc()),
+            assets: vec![GitHubReleaseAsset {
+                name: target.archive_name.into(),
+                size: 300,
+                browser_download_url: "https://example.com/draft.tar.gz".into(),
+                updated_at: DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+                    .ok()
+                    .map(|d| d.to_utc()),
+                digest: None,
+            }],
+        },
+        GitHubRelease {
+            tag_name: "macos-only".into(),
+            name: "macOS only".into(),
+            body: String::new(),
+            draft: false,
+            prerelease: false,
+            html_url: "https://example.com/mac".into(),
+            published_at: DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+                .ok()
+                .map(|d| d.to_utc()),
+            assets: vec![GitHubReleaseAsset {
+                name: "modscan-md3e-macos-arm64.tar.gz".into(),
+                size: 300,
+                browser_download_url: "https://example.com/mac.tar.gz".into(),
+                updated_at: DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+                    .ok()
+                    .map(|d| d.to_utc()),
+                digest: None,
+            }],
+        },
+    ];
+
+    let selected = select_latest_release_for_target(&releases, &target).expect("select nightly");
+    assert_eq!(selected.tag_name, "nightly");
+    assert_eq!(selected.short_sha.as_deref(), Some("abfc471"));
+    assert_eq!(
+        selected.checksum_url.as_deref(),
+        Some("https://example.com/SHA256SUMS.txt")
+    );
+    assert_eq!(selected.asset_digest_sha256.as_deref(), Some(h1));
+}
+
+#[test]
+fn app_updater_evaluates_availability() {
+    use crate::app_updater::{
+        BuildInfo, RemoteAppBuild, UpdateAvailability, evaluate_update_availability,
+    };
+    use chrono::DateTime;
+
+    let remote_ts = DateTime::parse_from_rfc3339("2026-12-14T17:13:13Z")
+        .unwrap()
+        .to_utc();
+    let older_ts = DateTime::parse_from_rfc3339("2026-12-10T10:00:00Z")
+        .unwrap()
+        .to_utc();
+    let newer_ts = DateTime::parse_from_rfc3339("2026-12-15T10:00:00Z")
+        .unwrap()
+        .to_utc();
+
+    let remote_nightly = RemoteAppBuild {
+        tag_name: "nightly".into(),
+        release_name: "Nightly (abfc47171f98f5d776a2ba9b5b3e11b41f8f1942)".into(),
+        commit_sha: Some("abfc47171f98f5d776a2ba9b5b3e11b41f8f1942".into()),
+        short_sha: Some("abfc471".into()),
+        prerelease: true,
+        html_url: "https://example.com".into(),
+        asset_name: "modscan-md3e-linux-x86_64.tar.gz".into(),
+        asset_url: "https://example.com/nightly.tar.gz".into(),
+        asset_size: 100,
+        asset_updated_at: Some(remote_ts),
+        checksum_url: None,
+        asset_digest_sha256: None,
+    };
+
+    let same_sha = BuildInfo {
+        pkg_version: "0.1.0".into(),
+        commit_sha: "abfc471".into(),
+        short_sha: "abfc471".into(),
+        build_ref: "main".into(),
+        commit_timestamp: Some(remote_ts),
+    };
+    assert_eq!(
+        evaluate_update_availability(&same_sha, &remote_nightly),
+        UpdateAvailability::UpToDate
+    );
+
+    let older_sha = BuildInfo {
+        pkg_version: "0.1.0".into(),
+        commit_sha: "fff2b253a7fbd5e31760e982e965edad2d373bed".into(),
+        short_sha: "fff2b25".into(),
+        build_ref: "main".into(),
+        commit_timestamp: Some(older_ts),
+    };
+    assert_eq!(
+        evaluate_update_availability(&older_sha, &remote_nightly),
+        UpdateAvailability::UpdateAvailable
+    );
+
+    let ahead_sha = BuildInfo {
+        pkg_version: "0.1.0".into(),
+        commit_sha: "deadbeef00000000000000000000000000000000".into(),
+        short_sha: "deadbee".into(),
+        build_ref: "main".into(),
+        commit_timestamp: Some(newer_ts),
+    };
+    assert_eq!(
+        evaluate_update_availability(&ahead_sha, &remote_nightly),
+        UpdateAvailability::LocalAhead
+    );
+
+    let remote_semver = RemoteAppBuild {
+        tag_name: "v0.2.0".into(),
+        release_name: "v0.2.0".into(),
+        commit_sha: None,
+        short_sha: None,
+        prerelease: false,
+        ..remote_nightly
+    };
+    let unknown_sha = BuildInfo {
+        pkg_version: "0.1.0".into(),
+        commit_sha: "unknown".into(),
+        short_sha: "unknown".into(),
+        build_ref: String::new(),
+        commit_timestamp: None,
+    };
+    assert_eq!(
+        evaluate_update_availability(&unknown_sha, &remote_semver),
+        UpdateAvailability::UpdateAvailable
+    );
+}
+
+#[test]
+fn app_updater_extracts_verifies_replaces_and_rejects_traversal() {
+    use crate::app_updater::{
+        extract_binary_from_tar_gz, extract_binary_from_zip, replace_executable, sha256_hex,
+    };
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Real .tar.gz with `./modscan-md3e` (matches ci.yml `tar -czf ... -C dist .`)
+    let tar_path = tmp.path().join("modscan-md3e-linux-x86_64.tar.gz");
+    let new_bin_bytes = b"#!/bin/sh\necho updated\n";
+    {
+        let tar_file = std::fs::File::create(&tar_path).unwrap();
+        let gz = GzEncoder::new(tar_file, Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(new_bin_bytes.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "./modscan-md3e", &new_bin_bytes[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    let archive_bytes = std::fs::read(&tar_path).unwrap();
+    assert_eq!(sha256_hex(&archive_bytes).len(), 64);
+
+    let staged_unix = tmp.path().join("modscan-md3e.new");
+    let target_unix = tmp.path().join("modscan-md3e");
+    std::fs::write(&target_unix, b"old-binary").unwrap();
+
+    extract_binary_from_tar_gz(&tar_path, "modscan-md3e", &staged_unix)
+        .expect("extract tar.gz binary");
+    replace_executable(&staged_unix, &target_unix).expect("replace executable");
+    assert_eq!(std::fs::read(&target_unix).unwrap(), new_bin_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target_unix).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "replaced binary must remain executable");
+    }
+
+    // 2. Real .zip with `modscan-md3e.exe`
+    let zip_path = tmp.path().join("modscan-md3e-windows-x86_64.zip");
+    let win_bin_bytes = b"MZ-updated-exe";
+    {
+        let zip_file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(zip_file);
+        writer
+            .start_file("modscan-md3e.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(win_bin_bytes).unwrap();
+        writer.finish().unwrap();
+    }
+
+    let staged_win = tmp.path().join("modscan-md3e.exe.new");
+    extract_binary_from_zip(&zip_path, "modscan-md3e.exe", &staged_win)
+        .expect("extract zip binary");
+    assert_eq!(std::fs::read(&staged_win).unwrap(), win_bin_bytes);
+
+    // 3. Path traversal rejection in zip
+    let evil_zip = tmp.path().join("evil.zip");
+    {
+        let zip_file = std::fs::File::create(&evil_zip).unwrap();
+        let mut writer = zip::ZipWriter::new(zip_file);
+        writer
+            .start_file("../evil", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"boom").unwrap();
+        writer.finish().unwrap();
+    }
+    let err = extract_binary_from_zip(&evil_zip, "evil", &tmp.path().join("evil.out"))
+        .expect_err("zip traversal must be rejected");
+    assert!(err.to_string().contains("path traversal"));
+
+    // 4. Path traversal rejection in tar.gz
+    let evil_tar = tmp.path().join("evil.tar.gz");
+    {
+        let tar_file = std::fs::File::create(&evil_tar).unwrap();
+        let gz = GzEncoder::new(tar_file, Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        let raw_name = b"../evil";
+        header.as_gnu_mut().unwrap().name[..raw_name.len()].copy_from_slice(raw_name);
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &b"boom"[..]).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let err = extract_binary_from_tar_gz(&evil_tar, "evil", &tmp.path().join("evil-tar.out"))
+        .expect_err("tar traversal must be rejected");
+    assert!(err.to_string().contains("path traversal"));
+}
+

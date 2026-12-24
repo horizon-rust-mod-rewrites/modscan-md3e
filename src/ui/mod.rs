@@ -1,12 +1,14 @@
 //! Root Material 3 Expressive GPUI application shell (`TopAppBar` + 3-column Filters | Mod List | Mod Detail + `Snackbar`).
 
 mod add_mod_dialog;
+mod app_update_dialog;
 mod catalog;
 mod detail;
 mod mod_list;
 mod overview;
 
 use add_mod_dialog::AddModDialogState;
+use app_update_dialog::AppUpdateDialogState;
 
 use gpui::{
     App, Context, Entity, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -266,6 +268,7 @@ pub struct ModScanApp {
     pub accordion: DetailAccordionState,
 
     pub add_dialog: AddModDialogState,
+    pub app_update: AppUpdateDialogState,
     pub confirm_delete_all: bool,
 
     pub updating: Option<UpdateBannerState>,
@@ -425,6 +428,7 @@ impl ModScanApp {
             api_status_filter: ApiStatusFilter::All,
             accordion: DetailAccordionState::default(),
             add_dialog,
+            app_update: AppUpdateDialogState::default(),
             confirm_delete_all: false,
             updating: None,
             exporting_unknowns: false,
@@ -454,6 +458,7 @@ impl ModScanApp {
         app.recompute_diffs();
         app.recompute_filtered(cx);
         app.recompute_catalog(cx);
+        app.start_check_app_updates(false, cx);
         app
     }
 
@@ -1619,6 +1624,35 @@ impl ModScanApp {
                 this.export_current_csv(cx);
             }));
 
+        let app_update_btn = if self.app_update.is_installed() {
+            material_button("restart-app-update-btn", ButtonVariant::Filled)
+                .icon(sym_icon("restart_alt"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_app_update_dialog(cx);
+                }))
+                .child("Restart")
+                .into_any_element()
+        } else if self.app_update.has_update_available() {
+            material_button("app-update-available-btn", ButtonVariant::Tonal)
+                .icon(sym_icon("upgrade"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_app_update_dialog(cx);
+                }))
+                .child("Update App")
+                .into_any_element()
+        } else {
+            IconButton::new(
+                "check-app-update-btn",
+                sym_icon("system_update_alt"),
+                "Check for ModScan app updates (GitHub Actions)",
+            )
+            .variant(IconButtonVariant::Standard)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_app_update_dialog(cx);
+            }))
+            .into_any_element()
+        };
+
         let theme_icon = if self.dark_mode {
             "light_mode"
         } else {
@@ -1681,6 +1715,7 @@ impl ModScanApp {
             .action(update_btn)
             .action(import_btn)
             .action(export_btn)
+            .action(app_update_btn)
             .action(theme_btn)
     }
 
@@ -1934,6 +1969,7 @@ impl Render for ModScanApp {
             .child(self.render_update_progress_bar(window, cx))
             .child(main_workspace)
             .child(self.render_add_mod_dialog(cx))
+            .child(self.render_app_update_dialog(window, cx))
             .child(self.render_delete_all_dialog(cx))
             .children(snackbar_el)
             .children(autoscroll_indicator)

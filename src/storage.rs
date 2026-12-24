@@ -67,6 +67,11 @@ impl AppPaths {
         self.root.join("exports")
     }
 
+    /// Directory for staged application update archives (`updates/`).
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(self.jars_dir())?;

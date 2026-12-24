@@ -18,6 +18,12 @@ A native Rust desktop application built with **GPUI** and **`gpui-kit-material`*
   - Shallow-clones or updates `https://github.com/hopper-rust/hopper` in the OS app data directory (`hopper/`).
   - Downloads missing release JARs from Modrinth v2 into `jars/<sha1>.jar` with SHA-1 verification.
   - Re-scans all mods in parallel with `rayon` for both Horizon and Sunrise, atomically persists `scans-horizon.json` and `scans-sunrise.json`, swaps live UI state cleanly, and reports commit SHA, mapping count, and changed mods in a Material 3 `Snackbar` (with Retry on error).
+- **Integrated GPU by Default:**
+  - On hybrid Linux laptops, reads cached `/sys/class/drm` metadata before GPUI initializes to prefer the integrated GPU and avoid waking a sleeping NVIDIA dGPU (set `MODSCAN_USE_DGPU=1` or standard Vulkan/Mesa overrides to opt back into the dGPU).
+  - On Windows, exports `NvOptimusEnablement = 0` and `AmdPowerXpressRequestHighPerformance = 0` to discourage driver auto-promotion to the dGPU; on macOS, embeds `NSSupportsAutomaticGraphicsSwitching = true` alongside GPUI's low-power Metal selection.
+- **GitHub Actions App Updater:**
+  - Silently checks GitHub Releases published by `.github/workflows/ci.yml` on launch (and on demand from the top bar), comparing embedded commit SHA/semver against the newest platform artifact (`linux-x86_64`, `windows-x86_64`, `macos-arm64`).
+  - Downloads with live progress, verifies SHA-256 against the published `.sha256` / `SHA256SUMS.txt` (or GitHub asset digest), extracts and replaces the running executable in place, and offers one-click restart.
 
 ## Local Cache Layout
 
